@@ -1156,10 +1156,31 @@ button {
   color: var(--status-danger);
 }
 
-.kb-action-row {
+.kb-backdrop {
+  align-items: flex-start;
+  padding-top: max(22px, env(safe-area-inset-top));
+}
+
+.kb-search-row {
   display: grid;
-  grid-template-columns: 1fr 0.75fr 0.9fr 1.35fr;
+  grid-template-columns: 1.25fr 1fr 1fr;
   gap: 8px;
+}
+
+.kb-mini-dpad {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 6px;
+}
+
+.kb-mini-btn {
+  height: 38px;
+  font-size: 12px;
+}
+
+.kb-ok-mini {
+  color: var(--accent);
+  border-color: rgba(242, 107, 58, 0.35);
 }
 
 .kb-btn {
@@ -1172,9 +1193,15 @@ button {
   font-size: 13px;
 }
 
+.kb-submit-btn:disabled,
+.kb-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .kb-tip {
   font-size: 11px;
-  line-height: 1.4;
+  line-height: 1.45;
   color: var(--ink-muted);
 }
 

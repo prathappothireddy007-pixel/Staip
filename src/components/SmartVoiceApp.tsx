@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   QUICK_PHRASE_SUGGESTIONS,
   type ParseResult,
+  type TizenKey,
   type TvCommandAction,
 } from "@/lib/commands";
 import { parseVoiceCommandRules } from "@/lib/parser";
@@ -11,6 +12,7 @@ import {
   DEFAULT_TV_CONFIG,
   dispatchToNativeTizen,
   getNativeSamsungTvPlugin,
+  openUrlOnNativeTizen,
   sendTextToNativeTizen,
   type TvConnectionConfig,
 } from "@/lib/tv-transport";
@@ -197,9 +199,8 @@ export function SmartVoiceApp() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [kbText, setKbText] = useState("");
-  const [kbLiveSync, setKbLiveSync] = useState(true);
   const [kbStatus, setKbStatus] = useState<{ text: string; tone: "idle" | "ok" | "err" }>({
-    text: "Type with your phone keyboard — mirrors live to TV",
+    text: "Use YT Search for YouTube, Web/URL for sites, or Send Text on Samsung boxes",
     tone: "idle",
   });
   const [kbVoiceActive, setKbVoiceActive] = useState(false);
@@ -471,46 +472,22 @@ export function SmartVoiceApp() {
     });
   };
 
-  const handleKeyboardSend = useCallback(
-    async (text: string, opts: { end?: boolean; submit?: boolean } = {}) => {
+  const handleKeyboardSendText = useCallback(
+    async (text: string) => {
       if (config.mode === "simulator") {
         setSimState((prev) => ({
           ...prev,
           typedText: text,
-          lastKeyLabel: opts.submit
-            ? "IME:SUBMIT"
-            : opts.end
-            ? "IME:DONE"
-            : text
-            ? "IME:LIVE"
-            : "IME:CLEAR",
+          lastKeyLabel: text ? "IME:SEND" : "IME:CLEAR",
         }));
         setKbStatus({
-          text: opts.submit
-            ? `Searched "${text || "(empty)"}" · simulator`
-            : opts.end
-            ? "Finished typing · simulator"
-            : text
-            ? `Live synced "${text}" · simulator`
-            : "Cleared TV input · simulator",
+          text: text ? `Sent "${text}" to TV box · simulator` : "Cleared TV input · simulator",
           tone: "ok",
         });
-        if (opts.submit && text.trim()) {
-          setHistory((prev) => [
-            {
-              id: `${Date.now()}-kb`,
-              phrase: `⌨ ${text}`,
-              summary: "Keyboard Search",
-              source: "keyboard",
-              ok: true,
-            },
-            ...prev.slice(0, 7),
-          ]);
-        }
         return;
       }
 
-      const result = await sendTextToNativeTizen(text, config, opts);
+      const result = await sendTextToNativeTizen(text, config, { end: true });
       setLastLatency(result.latencyMs);
       if (result.newToken) {
         persistConfig({ ...config, pairingToken: result.newToken });
@@ -519,20 +496,73 @@ export function SmartVoiceApp() {
         text: `${result.message} (${result.latencyMs}ms)`,
         tone: result.ok ? "ok" : "err",
       });
-      if (opts.submit && text.trim()) {
+    },
+    [config, persistConfig]
+  );
+
+  const handleKeyboardOpenSearch = useCallback(
+    async (target: "youtube" | "web") => {
+      const q = kbText.trim();
+      if (!q) return;
+      const url =
+        target === "youtube"
+          ? `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`
+          : /^https?:\/\//i.test(q)
+          ? q
+          : `https://www.google.com/search?q=${encodeURIComponent(q)}`;
+
+      if (config.mode === "simulator") {
+        setSimState((prev) => ({
+          ...prev,
+          activeApp: "browser",
+          typedText: q,
+          lastKeyLabel: target === "youtube" ? "YT:SEARCH" : "WEB:OPEN",
+        }));
+        setKbStatus({
+          text: `Opened ${target === "youtube" ? "YouTube search" : "Browser"} for "${q}" · simulator`,
+          tone: "ok",
+        });
         setHistory((prev) => [
           {
             id: `${Date.now()}-kb`,
-            phrase: `⌨ ${text}`,
-            summary: result.ok ? "Keyboard Search" : "Failed",
+            phrase: `⌨ ${q}`,
+            summary: target === "youtube" ? "YT Search" : "Web Open",
             source: "keyboard",
-            ok: result.ok,
+            ok: true,
           },
           ...prev.slice(0, 7),
         ]);
+        return;
       }
+
+      const result = await openUrlOnNativeTizen(url, config);
+      setLastLatency(result.latencyMs);
+      if (result.newToken) {
+        persistConfig({ ...config, pairingToken: result.newToken });
+      }
+      setKbStatus({
+        text: `${result.message} (${result.latencyMs}ms)`,
+        tone: result.ok ? "ok" : "err",
+      });
+      setHistory((prev) => [
+        {
+          id: `${Date.now()}-kb`,
+          phrase: `⌨ ${q}`,
+          summary: result.ok ? (target === "youtube" ? "YT Search" : "Web Open") : "Failed",
+          source: "keyboard",
+          ok: result.ok,
+        },
+        ...prev.slice(0, 7),
+      ]);
     },
-    [config, persistConfig]
+    [config, kbText, persistConfig]
+  );
+
+  const handleKeyboardKey = useCallback(
+    (key: TizenKey, label: string) => {
+      void executeActions([{ type: "key", key, repeat: 1, label }], label, "keyboard");
+    },
+    [executeActions]
   );
 
   const handleKeyboardDictate = () => {
@@ -549,11 +579,8 @@ export function SmartVoiceApp() {
         .then((res) => {
           setKbVoiceActive(false);
           if (res.ok && res.text?.trim()) {
-            const spoken = res.text.trim();
-            setKbText(spoken);
-            if (!kbLiveSync) {
-              void handleKeyboardSend(spoken, { end: false, submit: false });
-            }
+            setKbText(res.text.trim());
+            setKbStatus({ text: `Ready: "${res.text.trim()}" — tap YT Search, Web, or Send Text`, tone: "ok" });
           } else {
             setKbStatus({ text: res.message || "No speech captured.", tone: "err" });
           }
@@ -579,9 +606,7 @@ export function SmartVoiceApp() {
       const spoken = event.results[0]?.[0]?.transcript?.trim();
       if (spoken) {
         setKbText(spoken);
-        if (!kbLiveSync) {
-          void handleKeyboardSend(spoken, { end: false, submit: false });
-        }
+        setKbStatus({ text: `Ready: "${spoken}" — tap YT Search, Web, or Send Text`, tone: "ok" });
       }
     };
     recognition.onerror = () => {
@@ -805,13 +830,13 @@ export function SmartVoiceApp() {
         <KeyboardSheet
           value={kbText}
           onChange={setKbText}
-          liveSync={kbLiveSync}
-          onToggleLiveSync={() => setKbLiveSync((prev) => !prev)}
           statusText={kbStatus.text}
           statusTone={kbStatus.tone}
           voiceActive={kbVoiceActive}
           onDictate={handleKeyboardDictate}
-          onSend={(text, opts) => void handleKeyboardSend(text, opts)}
+          onSendText={(text) => void handleKeyboardSendText(text)}
+          onOpenSearch={(target) => void handleKeyboardOpenSearch(target)}
+          onSendKey={handleKeyboardKey}
           onClose={() => setKeyboardOpen(false)}
         />
       )}

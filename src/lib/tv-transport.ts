@@ -112,8 +112,9 @@ interface CapacitorSamsungTvPlugin {
   sendText?(opts: {
     text: string;
     end?: boolean;
-    submit?: boolean;
-  }): Promise<{ ok: boolean; message?: string }>;
+  }): Promise<{ ok: boolean; message?: string; imeActive?: boolean; lastEvent?: string }>;
+  openUrl?(opts: { url: string }): Promise<{ ok: boolean; message?: string }>;
+  getImeState?(): Promise<{ ok: boolean; imeActive?: boolean; lastEvent?: string; connected?: boolean }>;
   launchApp(opts: { appId: string }): Promise<{ ok: boolean; message?: string }>;
   wakeOnLan(opts: { mac: string; broadcastIp?: string }): Promise<{ ok: boolean; message?: string }>;
   listenVoice?(opts: { lang: string }): Promise<{ ok: boolean; text?: string; message?: string }>;
@@ -219,7 +220,7 @@ export async function dispatchToNativeTizen(
 export async function sendTextToNativeTizen(
   text: string,
   config: TvConnectionConfig,
-  options: { end?: boolean; submit?: boolean } = {}
+  options: { end?: boolean } = {}
 ): Promise<TransportResponse> {
   const started = performance.now();
   const plugin = getNativeSamsungTvPlugin();
@@ -228,7 +229,7 @@ export async function sendTextToNativeTizen(
     return {
       ok: false,
       latencyMs: Math.round(performance.now() - started),
-      message: "Install SmartVoice v1.2 APK to type live onto your real TV.",
+      message: "Install SmartVoice v1.3 APK to type onto your real TV.",
     };
   }
 
@@ -236,7 +237,7 @@ export async function sendTextToNativeTizen(
     return {
       ok: false,
       latencyMs: Math.round(performance.now() - started),
-      message: "Update to SmartVoice v1.2 APK to enable Live Keyboard.",
+      message: "Update to SmartVoice v1.3 APK to use the fixed Live Keyboard.",
     };
   }
 
@@ -257,13 +258,12 @@ export async function sendTextToNativeTizen(
 
     const res = await plugin.sendText({
       text,
-      end: options.end,
-      submit: options.submit,
+      end: options.end ?? true,
     });
     return {
       ok: res.ok,
       latencyMs: Math.round(performance.now() - started),
-      message: res.message || (res.ok ? "Synced to TV" : "Text send failed"),
+      message: res.message || (res.ok ? "Sent to TV" : "Text send failed"),
       newToken: conn.token && conn.token !== config.pairingToken ? conn.token : undefined,
     };
   } catch (err) {
@@ -271,6 +271,51 @@ export async function sendTextToNativeTizen(
       ok: false,
       latencyMs: Math.round(performance.now() - started),
       message: err instanceof Error ? err.message : "Live keyboard send failed",
+    };
+  }
+}
+
+export async function openUrlOnNativeTizen(
+  url: string,
+  config: TvConnectionConfig
+): Promise<TransportResponse> {
+  const started = performance.now();
+  const plugin = getNativeSamsungTvPlugin();
+
+  if (!plugin?.openUrl) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - started),
+      message: "Update to SmartVoice v1.3 APK to launch YT/Web search on your TV.",
+    };
+  }
+
+  try {
+    const conn = await plugin.connect({
+      ip: config.tvIp,
+      port: config.tvPort,
+      name: config.deviceName,
+      token: config.pairingToken || undefined,
+    });
+    if (!conn.ok) {
+      return {
+        ok: false,
+        latencyMs: Math.round(performance.now() - started),
+        message: conn.message || "Could not connect to TV.",
+      };
+    }
+    const res = await plugin.openUrl({ url });
+    return {
+      ok: res.ok,
+      latencyMs: Math.round(performance.now() - started),
+      message: res.message || (res.ok ? "Opened in TV Browser" : "Failed to open URL"),
+      newToken: conn.token && conn.token !== config.pairingToken ? conn.token : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - started),
+      message: err instanceof Error ? err.message : "Failed to open URL on TV",
     };
   }
 }

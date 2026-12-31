@@ -61,6 +61,8 @@ public class SamsungTvPlugin extends Plugin {
     private String connectedKey = "";
     private String connectedEndpoint = "";
     private String activeIp = "";
+    private volatile boolean imeActive = false;
+    private volatile String lastTvEvent = "";
 
     private static boolean isPrivateLanIp(String host) {
         return host.startsWith("192.168.")
@@ -151,6 +153,12 @@ public class SamsungTvPlugin extends Plugin {
                     try {
                         JSONObject json = new JSONObject(text);
                         String event = json.optString("event", "");
+                        lastTvEvent = event;
+                        if ("ms.remote.imeStart".equals(event)) {
+                            imeActive = true;
+                        } else if ("ms.remote.imeEnd".equals(event)) {
+                            imeActive = false;
+                        }
                         if ("ms.channel.connect".equals(event)) {
                             JSONObject data = json.optJSONObject("data");
                             if (data != null && data.has("token")) {
@@ -354,10 +362,54 @@ public class SamsungTvPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getImeState(PluginCall call) {
+        call.resolve(new JSObject()
+                .put("ok", true)
+                .put("imeActive", imeActive)
+                .put("lastEvent", lastTvEvent)
+                .put("connected", activeSocket != null));
+    }
+
+    @PluginMethod
+    public void openUrl(PluginCall call) {
+        String url = call.getString("url", "").trim();
+        if (url.isEmpty() || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            call.resolve(new JSObject().put("ok", false).put("message", "URL must start with http:// or https://"));
+            return;
+        }
+        WebSocket socket;
+        synchronized (socketLock) {
+            socket = activeSocket;
+        }
+        if (socket == null) {
+            call.resolve(new JSObject().put("ok", false).put("message", "Not connected to TV."));
+            return;
+        }
+        try {
+            JSONObject data = new JSONObject()
+                    .put("appId", "org.tizen.browser")
+                    .put("action_type", "NATIVE_LAUNCH")
+                    .put("metaTag", url);
+            JSONObject params = new JSONObject()
+                    .put("event", "ed.apps.launch")
+                    .put("to", "host")
+                    .put("data", data);
+            JSONObject payload = new JSONObject()
+                    .put("method", "ms.channel.emit")
+                    .put("params", params);
+            boolean sent = socket.send(payload.toString());
+            call.resolve(new JSObject()
+                    .put("ok", sent)
+                    .put("message", sent ? "Opened in TV Browser" : "Could not open URL on TV"));
+        } catch (Exception e) {
+            call.resolve(new JSObject().put("ok", false).put("message", e.getMessage()));
+        }
+    }
+
+    @PluginMethod
     public void sendText(PluginCall call) {
         String text = call.getString("text", "");
-        boolean endInput = Boolean.TRUE.equals(call.getBoolean("end", false));
-        boolean submit = Boolean.TRUE.equals(call.getBoolean("submit", false));
+        boolean endInput = Boolean.TRUE.equals(call.getBoolean("end", true));
 
         WebSocket socket;
         synchronized (socketLock) {
@@ -382,28 +434,28 @@ public class SamsungTvPlugin extends Plugin {
                     .put("params", inputParams);
             boolean sent = socket.send(inputPayload.toString());
 
-            if (sent && (endInput || submit)) {
-                Thread.sleep(75);
+            // Never blindly send KEY_ENTER here (on YouTube/Netflix grid keyboards it clicks letter "a"!).
+            // Send SendInputEnd cleanly so native Samsung IME boxes commit the string immediately.
+            if (sent && endInput) {
+                try {
+                    Thread.sleep(60);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
                 JSONObject endPayload = new JSONObject()
                         .put("method", "ms.remote.control")
                         .put("params", new JSONObject().put("TypeOfRemote", "SendInputEnd"));
                 socket.send(endPayload.toString());
             }
 
-            if (sent && submit) {
-                Thread.sleep(90);
-                JSONObject enterPayload = new JSONObject()
-                        .put("method", "ms.remote.control")
-                        .put("params", new JSONObject()
-                                .put("Cmd", "Click")
-                                .put("DataOfCmd", "KEY_ENTER")
-                                .put("Option", "false")
-                                .put("TypeOfRemote", "SendRemoteKey"));
-                socket.send(enterPayload.toString());
-            }
-
-            String msg = submit ? "Submitted to TV" : endInput ? "Finished typing" : "Live synced";
-            call.resolve(new JSObject().put("ok", sent).put("message", sent ? msg : "Text send failed"));
+            String msg = imeActive
+                    ? "Sent to TV input box"
+                    : "Sent (TV native keyboard not active — use YT/Web Search below for YouTube/Netflix)";
+            call.resolve(new JSObject()
+                    .put("ok", sent)
+                    .put("imeActive", imeActive)
+                    .put("lastEvent", lastTvEvent)
+                    .put("message", sent ? msg : "Text send failed"));
         } catch (Exception e) {
             call.resolve(new JSObject().put("ok", false).put("message", e.getMessage()));
         }
