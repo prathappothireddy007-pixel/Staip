@@ -8,7 +8,7 @@ const config = {
   appName: "SmartVoice",
   webDir: "www",
   server: {
-    url: "https://YOUR-PROJECT.vercel.app",
+    url: "https://staip.vercel.app",
     cleartext: false,
   },
   android: {
