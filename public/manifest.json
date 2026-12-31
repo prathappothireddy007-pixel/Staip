@@ -1,0 +1,17 @@
+{
+  "name": "SmartVoice TV Remote",
+  "short_name": "SmartVoice",
+  "description": "Voice control in English and Telugu for Samsung UA43T5450AKXXL Tizen TV",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#111215",
+  "theme_color": "#111215",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

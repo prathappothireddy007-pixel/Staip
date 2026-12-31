@@ -1,0 +1,168 @@
+import { type TizenKey, type TvCommandAction } from "./commands.ts";
+
+export type TransportMode = "simulator" | "capacitor-tizen";
+
+export interface TvConnectionConfig {
+  mode: TransportMode;
+  tvIp: string;
+  tvPort: number;
+  tvMac: string;
+  deviceName: string;
+  pairingToken: string;
+}
+
+export const DEFAULT_TV_CONFIG: TvConnectionConfig = {
+  mode: "simulator",
+  tvIp: "192.168.1.50",
+  tvPort: 8002,
+  tvMac: "AA:BB:CC:DD:EE:FF",
+  deviceName: "SmartVoice",
+  pairingToken: "",
+};
+
+export interface TransportResponse {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  newToken?: string;
+}
+
+export function buildTizenWsKeyPayload(key: TizenKey): string {
+  return JSON.stringify({
+    method: "ms.remote.control",
+    params: {
+      Cmd: "Click",
+      DataOfCmd: key,
+      Option: "false",
+      TypeOfRemote: "SendRemoteKey",
+    },
+  });
+}
+
+export function buildTizenAppLaunchPayload(appId: string): string {
+  return JSON.stringify({
+    method: "ms.channel.emit",
+    params: {
+      event: "ed.apps.launch",
+      to: "host",
+      data: {
+        action_type: "NATIVE_LAUNCH",
+        appId,
+      },
+    },
+  });
+}
+
+export function expandActionToKeys(action: TvCommandAction): TizenKey[] {
+  if (action.type === "key") {
+    return Array.from({ length: action.repeat ?? 1 }, () => action.key);
+  }
+  if (action.type === "power_off") {
+    return ["KEY_POWER"];
+  }
+  if (action.type === "channel_number") {
+    return action.channel
+      .split("")
+      .map((digit) => `KEY_${digit}` as TizenKey)
+      .concat(["KEY_ENTER"]);
+  }
+  return [];
+}
+
+interface CapacitorSamsungTvPlugin {
+  connect(opts: {
+    ip: string;
+    port: number;
+    name: string;
+    token?: string;
+  }): Promise<{ ok: boolean; token?: string; message?: string }>;
+  sendKey(opts: { key: string }): Promise<{ ok: boolean; message?: string }>;
+  launchApp(opts: { appId: string }): Promise<{ ok: boolean; message?: string }>;
+  wakeOnLan(opts: { mac: string; broadcastIp?: string }): Promise<{ ok: boolean; message?: string }>;
+}
+
+declare global {
+  interface Window {
+    Capacitor?: {
+      Plugins?: {
+        SamsungTv?: CapacitorSamsungTvPlugin;
+      };
+    };
+  }
+}
+
+export function getNativeSamsungTvPlugin(): CapacitorSamsungTvPlugin | null {
+  if (typeof window === "undefined") return null;
+  return window.Capacitor?.Plugins?.SamsungTv ?? null;
+}
+
+export async function dispatchToNativeTizen(
+  actions: TvCommandAction[],
+  config: TvConnectionConfig
+): Promise<TransportResponse> {
+  const started = performance.now();
+  const plugin = getNativeSamsungTvPlugin();
+
+  if (!plugin) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - started),
+      message:
+        "Native Capacitor bridge not detected. Running in a web browser? Use Simulator mode here, or install the SmartVoice Android APK to reach wss://" +
+        `${config.tvIp}:${config.tvPort}.`,
+    };
+  }
+
+  let newToken: string | undefined;
+  try {
+    const needsWake = actions.some((a) => a.type === "wake");
+    if (needsWake) {
+      await plugin.wakeOnLan({ mac: config.tvMac });
+    }
+
+    const nonWakeActions = actions.filter((a) => a.type !== "wake");
+    if (nonWakeActions.length > 0) {
+      const conn = await plugin.connect({
+        ip: config.tvIp,
+        port: config.tvPort,
+        name: config.deviceName,
+        token: config.pairingToken || undefined,
+      });
+      if (!conn.ok) {
+        return {
+          ok: false,
+          latencyMs: Math.round(performance.now() - started),
+          message: conn.message || "Could not connect to TV. Accept the Allow prompt on TV.",
+        };
+      }
+      if (conn.token && conn.token !== config.pairingToken) {
+        newToken = conn.token;
+      }
+
+      for (const action of nonWakeActions) {
+        if (action.type === "launch_app") {
+          await plugin.launchApp({ appId: action.appId });
+        } else {
+          const keys = expandActionToKeys(action);
+          for (const key of keys) {
+            await plugin.sendKey({ key });
+            await new Promise((r) => setTimeout(r, 140));
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      latencyMs: Math.round(performance.now() - started),
+      message: `Sent ${actions.map((a) => a.label).join(" → ")} over LAN`,
+      newToken,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - started),
+      message: err instanceof Error ? err.message : "TV transport failed",
+    };
+  }
+}

@@ -1,0 +1,594 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  QUICK_PHRASE_SUGGESTIONS,
+  type ParseResult,
+  type TvCommandAction,
+} from "@/lib/commands";
+import {
+  DEFAULT_TV_CONFIG,
+  dispatchToNativeTizen,
+  type TvConnectionConfig,
+} from "@/lib/tv-transport";
+import {
+  INITIAL_SIM_TV_STATE,
+  TvSimulatorScreen,
+  type SimulatedTvState,
+} from "./TvSimulatorScreen";
+import { RemotePad } from "./RemotePad";
+import { SettingsSheet } from "./SettingsSheet";
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionErrorEventLike {
+  error: string;
+}
+
+interface SpeechRecognitionInstance {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  continuous: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
+
+interface HistoryEntry {
+  id: string;
+  phrase: string;
+  summary: string;
+  source: string;
+  ok: boolean;
+}
+
+const STORAGE_KEY = "smartvoice.tv.config.v1";
+
+function getSpeechCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === "undefined") return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function applyActionToSimulator(
+  prev: SimulatedTvState,
+  action: TvCommandAction
+): SimulatedTvState {
+  if (action.type === "wake") {
+    return { ...prev, powerOn: true, lastKeyLabel: "WAKE / WOL" };
+  }
+  if (action.type === "power_off") {
+    return { ...prev, powerOn: false, lastKeyLabel: "KEY_POWER" };
+  }
+  if (action.type === "key" && action.key === "KEY_POWER") {
+    return { ...prev, powerOn: !prev.powerOn, lastKeyLabel: "KEY_POWER" };
+  }
+  if (!prev.powerOn) {
+    return { ...prev, lastKeyLabel: "TV OFF" };
+  }
+
+  if (action.type === "launch_app") {
+    return {
+      ...prev,
+      activeApp: action.app,
+      playing: true,
+      lastKeyLabel: `APP:${action.app.toUpperCase()}`,
+      cursorHint: action.label,
+    };
+  }
+
+  if (action.type === "channel_number") {
+    const ch = Number(action.channel) || prev.channel;
+    return {
+      ...prev,
+      activeApp: "livetv",
+      channel: ch,
+      playing: true,
+      lastKeyLabel: `CH ${ch}`,
+    };
+  }
+
+  const repeat = action.repeat ?? 1;
+  switch (action.key) {
+    case "KEY_VOLUP":
+      return {
+        ...prev,
+        muted: false,
+        volume: Math.min(100, prev.volume + repeat * 2),
+        lastKeyLabel: repeat > 1 ? `KEY_VOLUP ×${repeat}` : "KEY_VOLUP",
+      };
+    case "KEY_VOLDOWN":
+      return {
+        ...prev,
+        muted: false,
+        volume: Math.max(0, prev.volume - repeat * 2),
+        lastKeyLabel: repeat > 1 ? `KEY_VOLDOWN ×${repeat}` : "KEY_VOLDOWN",
+      };
+    case "KEY_MUTE":
+      return { ...prev, muted: !prev.muted, lastKeyLabel: "KEY_MUTE" };
+    case "KEY_CHUP":
+      return {
+        ...prev,
+        activeApp: "livetv",
+        channel: prev.channel + repeat,
+        lastKeyLabel: "KEY_CHUP",
+      };
+    case "KEY_CHDOWN":
+      return {
+        ...prev,
+        activeApp: "livetv",
+        channel: Math.max(1, prev.channel - repeat),
+        lastKeyLabel: "KEY_CHDOWN",
+      };
+    case "KEY_HOME":
+      return {
+        ...prev,
+        activeApp: "home",
+        cursorHint: "Home Hub",
+        lastKeyLabel: "KEY_HOME",
+      };
+    case "KEY_RETURN":
+      return {
+        ...prev,
+        activeApp: "home",
+        cursorHint: "Back",
+        lastKeyLabel: "KEY_RETURN",
+      };
+    case "KEY_SOURCE": {
+      const order: SimulatedTvState["source"][] = ["Live TV", "HDMI 1", "HDMI 2"];
+      const next = order[(order.indexOf(prev.source) + 1) % order.length];
+      return { ...prev, source: next, activeApp: "livetv", lastKeyLabel: `SRC:${next}` };
+    }
+    case "KEY_PLAY":
+      return { ...prev, playing: true, lastKeyLabel: "KEY_PLAY" };
+    case "KEY_PAUSE":
+      return { ...prev, playing: false, lastKeyLabel: "KEY_PAUSE" };
+    case "KEY_UP":
+      return { ...prev, cursorHint: "Focus: Up", lastKeyLabel: "KEY_UP" };
+    case "KEY_DOWN":
+      return { ...prev, cursorHint: "Focus: Down", lastKeyLabel: "KEY_DOWN" };
+    case "KEY_LEFT":
+      return { ...prev, cursorHint: "Focus: Left", lastKeyLabel: "KEY_LEFT" };
+    case "KEY_RIGHT":
+      return { ...prev, cursorHint: "Focus: Right", lastKeyLabel: "KEY_RIGHT" };
+    case "KEY_ENTER":
+      return { ...prev, cursorHint: "Selected item", lastKeyLabel: "KEY_ENTER" };
+    default:
+      return { ...prev, lastKeyLabel: action.key };
+  }
+}
+
+export function SmartVoiceApp() {
+  const [config, setConfig] = useState<TvConnectionConfig>(DEFAULT_TV_CONFIG);
+  const [lang, setLang] = useState<"auto" | "en-IN" | "te-IN">("auto");
+  const [simState, setSimState] = useState<SimulatedTvState>(INITIAL_SIM_TV_STATE);
+  const [listening, setListening] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [transcript, setTranscript] = useState("");
+  const [typedInput, setTypedInput] = useState("");
+  const [feedback, setFeedback] = useState<{
+    text: string;
+    tone: "idle" | "ok" | "err";
+  }>({ text: "Tap mic or try a quick English / Telugu phrase", tone: "idle" });
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [aiAvailable, setAiAvailable] = useState<boolean | null>(null);
+  const [lastLatency, setLastLatency] = useState<number | null>(null);
+
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<TvConnectionConfig>;
+        queueMicrotask(() => {
+          setConfig((prev) => ({ ...prev, ...parsed }));
+        });
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
+
+  const persistConfig = useCallback((next: TvConnectionConfig) => {
+    setConfig(next);
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const executeActions = useCallback(
+    async (actions: TvCommandAction[], phraseLabel: string, sourceLabel: string) => {
+      if (config.mode === "simulator") {
+        setSimState((prev) => actions.reduce(applyActionToSimulator, prev));
+        setLastLatency(12);
+        const summary = actions.map((a) => a.label).join(" → ");
+        setFeedback({ text: `${summary} · simulator`, tone: "ok" });
+        setHistory((prev) => [
+          {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            phrase: phraseLabel,
+            summary,
+            source: sourceLabel,
+            ok: true,
+          },
+          ...prev.slice(0, 7),
+        ]);
+        return;
+      }
+
+      const result = await dispatchToNativeTizen(actions, config);
+      setLastLatency(result.latencyMs);
+      if (result.newToken) {
+        persistConfig({ ...config, pairingToken: result.newToken });
+      }
+      setFeedback({
+        text: `${result.message} (${result.latencyMs}ms)`,
+        tone: result.ok ? "ok" : "err",
+      });
+      setHistory((prev) => [
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          phrase: phraseLabel,
+          summary: result.ok ? actions.map((a) => a.label).join(" → ") : "Failed",
+          source: sourceLabel,
+          ok: result.ok,
+        },
+        ...prev.slice(0, 7),
+      ]);
+    },
+    [config, persistConfig]
+  );
+
+  const submitVoiceText = useCallback(
+    async (text: string, hintOverride?: "auto" | "en-IN" | "te-IN") => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+      setTranscript(cleaned);
+      setBusy(true);
+      setFeedback({ text: "Parsing command…", tone: "idle" });
+
+      try {
+        const res = await fetch("/api/parse", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: cleaned,
+            lang: hintOverride ?? lang,
+            useAi: true,
+          }),
+        });
+        const data = (await res.json()) as ParseResult & { aiAvailable?: boolean };
+        if (typeof data.aiAvailable === "boolean") {
+          setAiAvailable(data.aiAvailable);
+        }
+
+        if (!data.ok || data.actions.length === 0) {
+          setFeedback({ text: data.explanation, tone: "err" });
+          setHistory((prev) => [
+            {
+              id: `${Date.now()}-err`,
+              phrase: cleaned,
+              summary: "Unrecognized",
+              source: "none",
+              ok: false,
+            },
+            ...prev.slice(0, 7),
+          ]);
+          return;
+        }
+
+        await executeActions(data.actions, cleaned, data.source);
+      } catch {
+        setFeedback({ text: "Could not reach /api/parse endpoint.", tone: "err" });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [executeActions, lang]
+  );
+
+  const toggleMic = () => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      setListening(false);
+      return;
+    }
+
+    const Ctor = getSpeechCtor();
+    if (!Ctor) {
+      setFeedback({
+        text: "Voice mic unavailable in this browser. Type a command below or open in Android Chrome.",
+        tone: "err",
+      });
+      return;
+    }
+
+    const recognition = new Ctor();
+    recognition.lang = lang === "te-IN" ? "te-IN" : "en-IN";
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    recognition.continuous = false;
+
+    let finalText = "";
+    recognition.onresult = (event) => {
+      let interim = "";
+      for (let i = 0; i < event.results.length; i++) {
+        const item = event.results[i];
+        if (item.isFinal) {
+          finalText += item[0].transcript + " ";
+        } else {
+          interim += item[0].transcript;
+        }
+      }
+      setTranscript((finalText || interim).trim());
+    };
+
+    recognition.onerror = (event) => {
+      setListening(false);
+      setFeedback({
+        text:
+          event.error === "not-allowed"
+            ? "Microphone permission denied. Allow mic access or type below."
+            : `Mic error: ${event.error}`,
+        tone: "err",
+      });
+    };
+
+    recognition.onend = () => {
+      setListening(false);
+      const result = finalText.trim();
+      if (result) {
+        void submitVoiceText(result);
+      }
+    };
+
+    recognitionRef.current = recognition;
+    setTranscript("");
+    setFeedback({
+      text: lang === "te-IN" ? "వింటున్నాను… (Speak Telugu)" : "Listening… (English / Tenglish)",
+      tone: "idle",
+    });
+    setListening(true);
+    recognition.start();
+  };
+
+  const handleTextSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!typedInput.trim()) return;
+    const cmd = typedInput;
+    setTypedInput("");
+    void submitVoiceText(cmd);
+  };
+
+  const handleQuickButton = (action: TvCommandAction) => {
+    setTranscript(action.label);
+    void executeActions([action], action.label, "button");
+  };
+
+  const toggleMode = () => {
+    persistConfig({
+      ...config,
+      mode: config.mode === "simulator" ? "capacitor-tizen" : "simulator",
+    });
+  };
+
+  return (
+    <main className="app-shell">
+      <header className="topbar">
+        <div className="brand-group">
+          <div className="brand-mark" aria-hidden="true">
+            <span className="brand-dot" />
+          </div>
+          <div>
+            <h1 className="brand-title">SmartVoice</h1>
+            <div className="brand-model">UA43T5450AKXXL</div>
+          </div>
+        </div>
+
+        <div className="topbar-actions">
+          <button
+            id="btn-mode-toggle"
+            type="button"
+            className={`mode-toggle ${
+              config.mode === "capacitor-tizen" ? "real-active" : "sim-active"
+            }`}
+            onClick={toggleMode}
+            title="Switch between Virtual TV Simulator and Real TV LAN bridge"
+          >
+            <span className="mode-led" />
+            {config.mode === "simulator" ? "Simulator" : "Real TV"}
+          </button>
+
+          <button
+            id="btn-settings"
+            type="button"
+            className="icon-btn"
+            onClick={() => setSettingsOpen(true)}
+            aria-label="Open TV settings"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.42 1.09H21a2 2 0 1 1 0 4h-.09c-.65.07-1.16.49-1.42 1.09Z" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <section className="chassis" aria-label="SmartVoice Remote Console">
+        {config.mode === "simulator" ? (
+          <TvSimulatorScreen state={simState} />
+        ) : (
+          <div className="real-status-strip">
+            <span className="target">
+              wss://{config.tvIp}:{config.tvPort}
+            </span>
+            <span className="state">
+              {config.pairingToken ? "Token saved" : "Pair on 1st cmd"}
+              {lastLatency !== null ? ` · ${lastLatency}ms` : ""}
+            </span>
+          </div>
+        )}
+
+        <div className="voice-console">
+          <div className="lang-row" role="tablist" aria-label="Voice recognition language">
+            <button
+              id="lang-auto"
+              type="button"
+              role="tab"
+              aria-selected={lang === "auto"}
+              className={`lang-btn ${lang === "auto" ? "active" : ""}`}
+              onClick={() => setLang("auto")}
+            >
+              Auto
+            </button>
+            <button
+              id="lang-en"
+              type="button"
+              role="tab"
+              aria-selected={lang === "en-IN"}
+              className={`lang-btn ${lang === "en-IN" ? "active" : ""}`}
+              onClick={() => setLang("en-IN")}
+            >
+              English
+            </button>
+            <button
+              id="lang-te"
+              type="button"
+              role="tab"
+              aria-selected={lang === "te-IN"}
+              className={`lang-btn ${lang === "te-IN" ? "active" : ""}`}
+              onClick={() => setLang("te-IN")}
+            >
+              తెలుగు
+            </button>
+          </div>
+
+          <div className={`mic-stage ${listening ? "listening" : ""}`}>
+            <span className="mic-ring" aria-hidden="true" />
+            <span className="mic-ring second" aria-hidden="true" />
+            <button
+              id="btn-mic"
+              type="button"
+              className={`mic-btn ${listening ? "listening" : ""} ${busy ? "busy" : ""}`}
+              onClick={toggleMic}
+              aria-label={listening ? "Stop listening" : "Start voice command"}
+              aria-pressed={listening}
+            >
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="9" y="3" width="6" height="11" rx="3" />
+                <path d="M5 11a7 7 0 0 0 14 0" />
+                <path d="M12 18v3M8 21h8" />
+              </svg>
+            </button>
+          </div>
+
+          <div className="transcript-box" aria-live="polite">
+            <div className={`transcript-text ${transcript ? "" : "placeholder"}`}>
+              {transcript || "Try “sound penchu 3” or “యూట్యూబ్ ఓపెన్ చేయి”"}
+            </div>
+            <div className={`feedback-line ${feedback.tone === "idle" ? "" : feedback.tone}`}>
+              {feedback.text}
+            </div>
+          </div>
+
+          <form className="command-form" onSubmit={handleTextSubmit}>
+            <label htmlFor="cmd-input" className="sr-only">
+              Type a voice command in English or Telugu
+            </label>
+            <input
+              id="cmd-input"
+              type="text"
+              className="command-input"
+              value={typedInput}
+              onChange={(e) => setTypedInput(e.target.value)}
+              placeholder="Type English, తెలుగు, or Tenglish…"
+              autoComplete="off"
+            />
+            <button id="btn-cmd-send" type="submit" className="send-btn" disabled={busy}>
+              Send
+            </button>
+          </form>
+
+          <div className="chip-strip" aria-label="Sample voice commands">
+            {QUICK_PHRASE_SUGGESTIONS.map((item) => (
+              <button
+                key={item.phrase}
+                type="button"
+                className="phrase-chip"
+                onClick={() => void submitVoiceText(item.phrase, item.lang)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <RemotePad onAction={handleQuickButton} disabled={busy} />
+      </section>
+
+      <section className="history-card" aria-label="Recent commands">
+        <div className="history-header">
+          <span className="history-title">Command Log</span>
+          {history.length > 0 && (
+            <button
+              type="button"
+              className="history-clear"
+              onClick={() => setHistory([])}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        {history.length === 0 ? (
+          <div className="history-empty">No commands sent yet.</div>
+        ) : (
+          <div className="history-list">
+            {history.map((entry) => (
+              <div key={entry.id} className="history-item">
+                <span className="history-phrase">{entry.phrase}</span>
+                <span
+                  className="history-action"
+                  style={entry.ok ? undefined : { color: "var(--status-danger)" }}
+                >
+                  {entry.summary} · {entry.source}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {settingsOpen && (
+        <SettingsSheet
+          config={config}
+          aiAvailable={aiAvailable}
+          onSave={persistConfig}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+    </main>
+  );
+}
