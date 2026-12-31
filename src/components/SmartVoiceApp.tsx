@@ -10,6 +10,7 @@ import { parseVoiceCommandRules } from "@/lib/parser";
 import {
   DEFAULT_TV_CONFIG,
   dispatchToNativeTizen,
+  getNativeSamsungTvPlugin,
   type TvConnectionConfig,
 } from "@/lib/tv-transport";
 import {
@@ -200,10 +201,19 @@ export function SmartVoiceApp() {
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(STORAGE_KEY);
+      const hasNative = Boolean(getNativeSamsungTvPlugin());
       if (saved) {
         const parsed = JSON.parse(saved) as Partial<TvConnectionConfig>;
         queueMicrotask(() => {
-          setConfig((prev) => ({ ...prev, ...parsed }));
+          setConfig((prev) => ({
+            ...prev,
+            ...parsed,
+            ...(hasNative && !parsed.mode ? { mode: "capacitor-tizen" } : {}),
+          }));
+        });
+      } else if (hasNative) {
+        queueMicrotask(() => {
+          setConfig((prev) => ({ ...prev, mode: "capacitor-tizen" }));
         });
       }
     } catch {
@@ -341,6 +351,35 @@ export function SmartVoiceApp() {
     if (listening) {
       recognitionRef.current?.stop();
       setListening(false);
+      return;
+    }
+
+    const voiceLang = lang === "te-IN" ? "te-IN" : "en-IN";
+    const nativePlugin = getNativeSamsungTvPlugin();
+    if (nativePlugin?.listenVoice) {
+      setListening(true);
+      setTranscript("");
+      setFeedback({
+        text: voiceLang === "te-IN" ? "వింటున్నాను… (Speak Telugu)" : "Listening… (English / Tenglish)",
+        tone: "idle",
+      });
+      void nativePlugin
+        .listenVoice({ lang: voiceLang })
+        .then((res) => {
+          setListening(false);
+          if (res.ok && res.text?.trim()) {
+            void submitVoiceText(res.text.trim());
+          } else {
+            setFeedback({
+              text: res.message || "No speech detected. Try again or type below.",
+              tone: "err",
+            });
+          }
+        })
+        .catch(() => {
+          setListening(false);
+          setFeedback({ text: "Voice input failed. Try again or type below.", tone: "err" });
+        });
       return;
     }
 

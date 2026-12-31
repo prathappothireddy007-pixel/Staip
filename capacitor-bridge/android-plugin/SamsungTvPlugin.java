@@ -1,11 +1,20 @@
 package com.smartvoice.samsungremote;
 
+import android.app.Activity;
+import android.content.Intent;
+import android.speech.RecognizerIntent;
 import android.util.Base64;
+
+import androidx.activity.result.ActivityResult;
+
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
+
+import org.json.JSONObject;
 
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -14,6 +23,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -27,12 +37,13 @@ import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
-import org.json.JSONObject;
 
 /**
- * Capacitor Android plugin for Samsung Tizen TVs (e.g., UA43T5450AKXXL).
- * Connects directly over home Wi-Fi to wss://<TV_IP>:8002/api/v2/channels/samsung.remote.control
- * so no always-on PC and no paid SmartThings API plan are required.
+ * Capacitor Android plugin for Samsung Tizen TVs (UA43T5450AKXXL).
+ * 1. Direct local Wi-Fi WebSocket: wss://<TV_IP>:8002/api/v2/channels/samsung.remote.control
+ *    (no IR blaster, no always-on PC, no paid SmartThings API).
+ * 2. Wake-on-LAN UDP magic packets.
+ * 3. Native Android voice recognition (en-IN & te-IN Telugu) via Google RecognizerIntent.
  */
 @CapacitorPlugin(name = "SamsungTv")
 public class SamsungTvPlugin extends Plugin {
@@ -47,7 +58,7 @@ public class SamsungTvPlugin extends Plugin {
 
     private OkHttpClient buildLanClient(String expectedHost) throws Exception {
         // Samsung Tizen TVs serve a self-signed TLS cert on port 8002.
-        // We restrict this trust override strictly to private LAN TV IPs.
+        // Restrict this trust manager strictly to private LAN TV IPs.
         TrustManager[] lanTrust = new TrustManager[]{
                 new X509TrustManager() {
                     @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
@@ -61,9 +72,41 @@ public class SamsungTvPlugin extends Plugin {
         return new OkHttpClient.Builder()
                 .sslSocketFactory(ssl.getSocketFactory(), (X509TrustManager) lanTrust[0])
                 .hostnameVerifier((hostname, session) -> hostname.equals(expectedHost) && isPrivateLanIp(hostname))
-                .connectTimeout(5, TimeUnit.SECONDS)
+                .connectTimeout(6, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
                 .build();
+    }
+
+    @PluginMethod
+    public void listenVoice(PluginCall call) {
+        String lang = call.getString("lang", "en-IN");
+        try {
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
+            intent.putExtra(RecognizerIntent.EXTRA_PROMPT,
+                    "te-IN".equals(lang) ? "తెలుగులో చెప్పండి (SmartVoice)" : "Speak TV command (English / Tenglish)");
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+            startActivityForResult(call, intent, "handleVoiceResult");
+        } catch (Exception e) {
+            call.resolve(new JSObject()
+                    .put("ok", false)
+                    .put("message", "Google voice recognition is not available on this phone."));
+        }
+    }
+
+    @ActivityCallback
+    private void handleVoiceResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+            ArrayList<String> matches = result.getData().getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+            if (matches != null && !matches.isEmpty()) {
+                call.resolve(new JSObject().put("ok", true).put("text", matches.get(0)));
+                return;
+            }
+        }
+        call.resolve(new JSObject().put("ok", false).put("message", "No speech captured. Tap mic and try again."));
     }
 
     @PluginMethod
@@ -74,7 +117,8 @@ public class SamsungTvPlugin extends Plugin {
         String token = call.getString("token", "");
 
         if (!isPrivateLanIp(ip)) {
-            call.resolve(new JSObject().put("ok", false).put("message", "TV IP must be a private home LAN IP (e.g. 192.168.1.50)."));
+            call.resolve(new JSObject().put("ok", false)
+                    .put("message", "TV IP must be a private home Wi-Fi IP (e.g. 192.168.55.104)."));
             return;
         }
 
@@ -125,17 +169,24 @@ public class SamsungTvPlugin extends Plugin {
                 }
 
                 @Override
+                public void onClosed(WebSocket ws, int code, String reason) {
+                    connectedKey = "";
+                    activeSocket = null;
+                }
+
+                @Override
                 public void onFailure(WebSocket ws, Throwable t, Response response) {
-                    errorRef.set("WebSocket failed: " + t.getMessage());
+                    errorRef.set("Could not reach TV at " + ip + ":" + port + " (" + t.getMessage() + ")");
                     connectedKey = "";
                     activeSocket = null;
                     latch.countDown();
                 }
             });
 
-            boolean completed = latch.await(12, TimeUnit.SECONDS);
+            boolean completed = latch.await(15, TimeUnit.SECONDS);
             if (!completed) {
-                call.resolve(new JSObject().put("ok", false).put("message", "Timed out waiting for TV Allow popup."));
+                call.resolve(new JSObject().put("ok", false)
+                        .put("message", "Timed out waiting for Allow popup on TV (" + ip + ")."));
                 return;
             }
             if (errorRef.get() != null) {
@@ -207,7 +258,8 @@ public class SamsungTvPlugin extends Plugin {
         try {
             String[] hex = macStr.split("[:\\-]");
             if (hex.length != 6) {
-                call.resolve(new JSObject().put("ok", false).put("message", "Invalid MAC address format."));
+                call.resolve(new JSObject().put("ok", false)
+                        .put("message", "Add TV MAC address in Settings to use Wake-on-LAN."));
                 return;
             }
             byte[] macBytes = new byte[6];
@@ -219,10 +271,12 @@ public class SamsungTvPlugin extends Plugin {
             for (int i = 6; i < packet.length; i += 6) {
                 System.arraycopy(macBytes, 0, packet, i, 6);
             }
-            InetAddress addr = InetAddress.getByName(broadcastIp);
             try (DatagramSocket socket = new DatagramSocket()) {
                 socket.setBroadcast(true);
-                socket.send(new DatagramPacket(packet, packet.length, addr, 9));
+                socket.send(new DatagramPacket(packet, packet.length, InetAddress.getByName(broadcastIp), 9));
+                if (!"255.255.255.255".equals(broadcastIp)) {
+                    socket.send(new DatagramPacket(packet, packet.length, InetAddress.getByName("255.255.255.255"), 9));
+                }
             }
             call.resolve(new JSObject().put("ok", true).put("message", "Wake-on-LAN packet sent"));
         } catch (Exception e) {

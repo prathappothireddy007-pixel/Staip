@@ -13,9 +13,9 @@ export interface TvConnectionConfig {
 
 export const DEFAULT_TV_CONFIG: TvConnectionConfig = {
   mode: "simulator",
-  tvIp: "192.168.1.50",
+  tvIp: "192.168.55.104",
   tvPort: 8002,
-  tvMac: "AA:BB:CC:DD:EE:FF",
+  tvMac: "",
   deviceName: "SmartVoice",
   pairingToken: "",
 };
@@ -79,6 +79,15 @@ interface CapacitorSamsungTvPlugin {
   sendKey(opts: { key: string }): Promise<{ ok: boolean; message?: string }>;
   launchApp(opts: { appId: string }): Promise<{ ok: boolean; message?: string }>;
   wakeOnLan(opts: { mac: string; broadcastIp?: string }): Promise<{ ok: boolean; message?: string }>;
+  listenVoice?(opts: { lang: string }): Promise<{ ok: boolean; text?: string; message?: string }>;
+}
+
+function getSubnetBroadcast(ip: string): string {
+  const parts = ip.trim().split(".");
+  if (parts.length === 4) {
+    return `${parts[0]}.${parts[1]}.${parts[2]}.255`;
+  }
+  return "255.255.255.255";
 }
 
 declare global {
@@ -117,7 +126,10 @@ export async function dispatchToNativeTizen(
   try {
     const needsWake = actions.some((a) => a.type === "wake");
     if (needsWake) {
-      await plugin.wakeOnLan({ mac: config.tvMac });
+      await plugin.wakeOnLan({
+        mac: config.tvMac,
+        broadcastIp: getSubnetBroadcast(config.tvIp),
+      });
     }
 
     const nonWakeActions = actions.filter((a) => a.type !== "wake");
