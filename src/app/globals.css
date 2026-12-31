@@ -388,6 +388,8 @@ button {
 
 /* Voice Console */
 .voice-console {
+  width: 100%;
+  min-width: 0;
   background: var(--bg-inset);
   border: 1px solid var(--border-subtle);
   border-radius: 18px;
@@ -585,11 +587,15 @@ button {
 
 /* Quick Phrase Chips */
 .chip-strip {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   display: flex;
   gap: 6px;
   overflow-x: auto;
-  padding-bottom: 2px;
+  padding: 0 2px 2px;
   scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
 }
 
 .chip-strip::-webkit-scrollbar {

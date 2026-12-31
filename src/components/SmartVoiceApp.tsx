@@ -6,6 +6,7 @@ import {
   type ParseResult,
   type TvCommandAction,
 } from "@/lib/commands";
+import { parseVoiceCommandRules } from "@/lib/parser";
 import {
   DEFAULT_TV_CONFIG,
   dispatchToNativeTizen,
@@ -266,20 +267,45 @@ export function SmartVoiceApp() {
     async (text: string, hintOverride?: "auto" | "en-IN" | "te-IN") => {
       const cleaned = text.trim();
       if (!cleaned) return;
+      const languageHint = hintOverride ?? lang;
       setTranscript(cleaned);
       setBusy(true);
       setFeedback({ text: "Parsing command…", tone: "idle" });
 
       try {
+        // Tier 1: run bilingual rule engine locally (0ms, works offline and avoids unnecessary server hops)
+        const localResult = parseVoiceCommandRules(cleaned, languageHint);
+        if (localResult.ok && localResult.actions.length > 0) {
+          await executeActions(localResult.actions, cleaned, localResult.source);
+          return;
+        }
+
+        // Tier 2: ask Vercel /api/parse (Gemini AI fallback when GEMINI_API_KEY is configured)
         const res = await fetch("/api/parse", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             text: cleaned,
-            lang: hintOverride ?? lang,
+            lang: languageHint,
             useAi: true,
           }),
         });
+
+        if (!res.ok) {
+          setFeedback({ text: localResult.explanation, tone: "err" });
+          setHistory((prev) => [
+            {
+              id: `${Date.now()}-err`,
+              phrase: cleaned,
+              summary: "Unrecognized",
+              source: "none",
+              ok: false,
+            },
+            ...prev.slice(0, 7),
+          ]);
+          return;
+        }
+
         const data = (await res.json()) as ParseResult & { aiAvailable?: boolean };
         if (typeof data.aiAvailable === "boolean") {
           setAiAvailable(data.aiAvailable);
@@ -302,7 +328,8 @@ export function SmartVoiceApp() {
 
         await executeActions(data.actions, cleaned, data.source);
       } catch {
-        setFeedback({ text: "Could not reach /api/parse endpoint.", tone: "err" });
+        const localFallback = parseVoiceCommandRules(cleaned, languageHint);
+        setFeedback({ text: localFallback.explanation, tone: "err" });
       } finally {
         setBusy(false);
       }
