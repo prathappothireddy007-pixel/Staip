@@ -19,11 +19,14 @@ import org.json.JSONObject;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -32,23 +35,32 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
+import okhttp3.ConnectionSpec;
+import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
+import okhttp3.RequestBody;
 import okhttp3.Response;
 import okhttp3.WebSocket;
 import okhttp3.WebSocketListener;
 
 /**
- * Capacitor Android plugin for Samsung Tizen TVs (UA43T5450AKXXL).
- * 1. Direct local Wi-Fi WebSocket: wss://<TV_IP>:8002/api/v2/channels/samsung.remote.control
- *    (no IR blaster, no always-on PC, no paid SmartThings API).
- * 2. Wake-on-LAN UDP magic packets.
- * 3. Native Android voice recognition (en-IN & te-IN Telugu) via Google RecognizerIntent.
+ * Capacitor Android plugin for Samsung Tizen TVs (UA43T5450AKXXL / 20_KANTS2_FHD_BASIC2).
+ *
+ * Features:
+ * 1. Dual-transport local Wi-Fi connect: fast TCP probe on requested port (default 8002 wss://),
+ *    with automatic fallback to ws://<TV_IP>:8001 when 8002 is closed/unreachable on BASIC2 firmware.
+ * 2. REST app launch fallback (POST http://<TV_IP>:8001/api/v2/applications/<appId>).
+ * 3. Dual-broadcast Wake-on-LAN UDP magic packets.
+ * 4. Native Android Google Voice Recognition (en-IN & te-IN Telugu) via RecognizerIntent.
  */
 @CapacitorPlugin(name = "SamsungTv")
 public class SamsungTvPlugin extends Plugin {
+    private final Object socketLock = new Object();
     private WebSocket activeSocket;
     private String connectedKey = "";
+    private String connectedEndpoint = "";
+    private String activeIp = "";
 
     private static boolean isPrivateLanIp(String host) {
         return host.startsWith("192.168.")
@@ -56,25 +68,147 @@ public class SamsungTvPlugin extends Plugin {
                 || host.matches("^172\\.(1[6-9]|2\\d|3[0-1])\\..*");
     }
 
-    private OkHttpClient buildLanClient(String expectedHost) throws Exception {
-        // Samsung Tizen TVs serve a self-signed TLS cert on port 8002.
-        // Restrict this trust manager strictly to private LAN TV IPs.
-        TrustManager[] lanTrust = new TrustManager[]{
-                new X509TrustManager() {
-                    @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
-                    @Override public void checkServerTrusted(X509Certificate[] chain, String authType) {}
-                    @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-                }
-        };
-        SSLContext ssl = SSLContext.getInstance("TLS");
-        ssl.init(null, lanTrust, new SecureRandom());
+    private static boolean isTcpPortOpen(String host, int port, int timeoutMs) {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), timeoutMs);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
 
-        return new OkHttpClient.Builder()
-                .sslSocketFactory(ssl.getSocketFactory(), (X509TrustManager) lanTrust[0])
-                .hostnameVerifier((hostname, session) -> hostname.equals(expectedHost) && isPrivateLanIp(hostname))
-                .connectTimeout(6, TimeUnit.SECONDS)
+    private OkHttpClient buildLanClient(String expectedHost, boolean useTls) throws Exception {
+        OkHttpClient.Builder builder = new OkHttpClient.Builder()
+                .connectTimeout(4, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
-                .build();
+                .retryOnConnectionFailure(false)
+                .connectionSpecs(Arrays.asList(
+                        ConnectionSpec.MODERN_TLS,
+                        ConnectionSpec.COMPATIBLE_TLS,
+                        ConnectionSpec.CLEARTEXT
+                ));
+
+        if (useTls) {
+            // Samsung Tizen TVs serve a self-signed TLS cert on port 8002.
+            // Scoped strictly to private RFC-1918 LAN TV IPs.
+            TrustManager[] lanTrust = new TrustManager[]{
+                    new X509TrustManager() {
+                        @Override public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+                        @Override public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+                        @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                    }
+            };
+            SSLContext ssl = SSLContext.getInstance("TLS");
+            ssl.init(null, lanTrust, new SecureRandom());
+            builder.sslSocketFactory(ssl.getSocketFactory(), (X509TrustManager) lanTrust[0])
+                    .hostnameVerifier((hostname, session) -> hostname.equals(expectedHost) && isPrivateLanIp(hostname));
+        }
+
+        return builder.build();
+    }
+
+    private static class ConnectAttemptResult {
+        final boolean ok;
+        final String token;
+        final String endpoint;
+        final String error;
+        final WebSocket socket;
+
+        ConnectAttemptResult(boolean ok, String token, String endpoint, String error, WebSocket socket) {
+            this.ok = ok;
+            this.token = token;
+            this.endpoint = endpoint;
+            this.error = error;
+            this.socket = socket;
+        }
+    }
+
+    private ConnectAttemptResult attemptWsConnect(
+            String ip,
+            int port,
+            boolean useTls,
+            String encodedName,
+            String token
+    ) {
+        String scheme = useTls ? "wss" : "ws";
+        String endpoint = scheme + "://" + ip + ":" + port;
+        String url = endpoint + "/api/v2/channels/samsung.remote.control?name="
+                + encodedName
+                + (token != null && !token.isEmpty() ? "&token=" + token : "");
+
+        try {
+            OkHttpClient client = buildLanClient(ip, useTls);
+            CountDownLatch latch = new CountDownLatch(1);
+            AtomicReference<String> receivedToken = new AtomicReference<>(token == null ? "" : token);
+            AtomicReference<String> errorRef = new AtomicReference<>(null);
+            AtomicReference<Boolean> successRef = new AtomicReference<>(false);
+            AtomicReference<WebSocket> wsRef = new AtomicReference<>(null);
+
+            Request request = new Request.Builder().url(url).build();
+            WebSocket ws = client.newWebSocket(request, new WebSocketListener() {
+                @Override
+                public void onMessage(WebSocket socket, String text) {
+                    try {
+                        JSONObject json = new JSONObject(text);
+                        String event = json.optString("event", "");
+                        if ("ms.channel.connect".equals(event)) {
+                            JSONObject data = json.optJSONObject("data");
+                            if (data != null && data.has("token")) {
+                                receivedToken.set(data.optString("token", ""));
+                            }
+                            successRef.set(true);
+                            latch.countDown();
+                        } else if ("ms.channel.unauthorized".equals(event)) {
+                            errorRef.set("TV denied pairing on " + endpoint + ". Press Allow on the TV popup (or check Device Connect Manager).");
+                            latch.countDown();
+                        } else if ("ms.channel.timeOut".equals(event)) {
+                            errorRef.set("TV pairing popup timed out on " + endpoint + ".");
+                            latch.countDown();
+                        }
+                    } catch (Exception e) {
+                        errorRef.set("Invalid TV response on " + endpoint + ": " + e.getMessage());
+                        latch.countDown();
+                    }
+                }
+
+                @Override
+                public void onClosed(WebSocket socket, int code, String reason) {
+                    synchronized (socketLock) {
+                        if (activeSocket == socket) {
+                            activeSocket = null;
+                            connectedKey = "";
+                        }
+                    }
+                }
+
+                @Override
+                public void onFailure(WebSocket socket, Throwable t, Response response) {
+                    String status = response != null ? (" HTTP " + response.code()) : "";
+                    errorRef.set("Failed on " + endpoint + status + ": " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                    synchronized (socketLock) {
+                        if (activeSocket == socket) {
+                            activeSocket = null;
+                            connectedKey = "";
+                        }
+                    }
+                    latch.countDown();
+                }
+            });
+            wsRef.set(ws);
+
+            boolean completed = latch.await(12, TimeUnit.SECONDS);
+            if (!completed) {
+                ws.cancel();
+                return new ConnectAttemptResult(false, "", endpoint, "Timed out waiting for Allow popup on " + endpoint + ".", null);
+            }
+            if (!Boolean.TRUE.equals(successRef.get())) {
+                ws.cancel();
+                return new ConnectAttemptResult(false, "", endpoint, errorRef.get() != null ? errorRef.get() : "Connection rejected on " + endpoint, null);
+            }
+            return new ConnectAttemptResult(true, receivedToken.get(), endpoint, null, wsRef.get());
+        } catch (Exception e) {
+            return new ConnectAttemptResult(false, "", endpoint, e.getMessage(), null);
+        }
     }
 
     @PluginMethod
@@ -111,8 +245,8 @@ public class SamsungTvPlugin extends Plugin {
 
     @PluginMethod
     public void connect(PluginCall call) {
-        String ip = call.getString("ip", "");
-        int port = call.getInt("port", 8002);
+        String ip = call.getString("ip", "").trim();
+        int preferredPort = call.getInt("port", 8002);
         String name = call.getString("name", "SmartVoice");
         String token = call.getString("token", "");
 
@@ -122,82 +256,71 @@ public class SamsungTvPlugin extends Plugin {
             return;
         }
 
-        String connectionSignature = ip + ":" + port + ":" + token;
-        if (activeSocket != null && connectionSignature.equals(connectedKey)) {
-            call.resolve(new JSObject().put("ok", true).put("token", token).put("message", "Already connected"));
-            return;
+        String requestedKey = ip + ":" + preferredPort + ":" + token;
+        synchronized (socketLock) {
+            if (activeSocket != null && requestedKey.equals(connectedKey)) {
+                call.resolve(new JSObject()
+                        .put("ok", true)
+                        .put("token", token)
+                        .put("message", "Connected via " + connectedEndpoint));
+                return;
+            }
+            if (activeSocket != null && ip.equals(activeIp) && !connectedEndpoint.isEmpty()) {
+                // Keep live fallback connection if same TV IP is already paired
+                call.resolve(new JSObject()
+                        .put("ok", true)
+                        .put("token", token)
+                        .put("message", "Connected via " + connectedEndpoint));
+                return;
+            }
         }
 
         try {
-            if (activeSocket != null) {
-                activeSocket.close(1000, "Reconnect");
-                activeSocket = null;
-            }
+            String encodedName = URLEncoder.encode(
+                    Base64.encodeToString(name.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP),
+                    "UTF-8"
+            );
+            String encodedToken = (token != null && !token.isEmpty())
+                    ? URLEncoder.encode(token, "UTF-8")
+                    : "";
 
-            String encodedName = Base64.encodeToString(name.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-            String url = "wss://" + ip + ":" + port + "/api/v2/channels/samsung.remote.control?name="
-                    + URLEncoder.encode(encodedName, "UTF-8")
-                    + (token != null && !token.isEmpty() ? "&token=" + URLEncoder.encode(token, "UTF-8") : "");
+            // Build ordered candidates: check fast TCP reachability so dead ports fail in <=2s
+            int[] portsToTry = preferredPort == 8001
+                    ? new int[]{8001, 8002}
+                    : new int[]{preferredPort, 8001};
 
-            OkHttpClient client = buildLanClient(ip);
-            CountDownLatch latch = new CountDownLatch(1);
-            AtomicReference<String> receivedToken = new AtomicReference<>(token == null ? "" : token);
-            AtomicReference<String> errorRef = new AtomicReference<>(null);
+            ArrayList<String> errors = new ArrayList<>();
+            for (int port : portsToTry) {
+                boolean useTls = (port == 8002);
+                if (!isTcpPortOpen(ip, port, 1800)) {
+                    errors.add("Port " + port + " closed/timed out");
+                    continue;
+                }
 
-            Request request = new Request.Builder().url(url).build();
-            activeSocket = client.newWebSocket(request, new WebSocketListener() {
-                @Override
-                public void onMessage(WebSocket ws, String text) {
-                    try {
-                        JSONObject json = new JSONObject(text);
-                        String event = json.optString("event", "");
-                        if ("ms.channel.connect".equals(event)) {
-                            JSONObject data = json.optJSONObject("data");
-                            if (data != null && data.has("token")) {
-                                receivedToken.set(data.optString("token", ""));
-                            }
-                            connectedKey = ip + ":" + port + ":" + receivedToken.get();
-                            latch.countDown();
-                        } else if ("ms.channel.unauthorized".equals(event)) {
-                            errorRef.set("TV denied pairing. Select Allow on the Samsung TV popup.");
-                            latch.countDown();
+                ConnectAttemptResult attempt = attemptWsConnect(ip, port, useTls, encodedName, encodedToken);
+                if (attempt.ok) {
+                    synchronized (socketLock) {
+                        if (activeSocket != null) {
+                            activeSocket.close(1000, "Reconnect");
                         }
-                    } catch (Exception e) {
-                        errorRef.set("Invalid TV response: " + e.getMessage());
-                        latch.countDown();
+                        activeSocket = attempt.socket;
+                        activeIp = ip;
+                        connectedEndpoint = attempt.endpoint;
+                        connectedKey = ip + ":" + preferredPort + ":" + attempt.token;
                     }
+                    call.resolve(new JSObject()
+                            .put("ok", true)
+                            .put("token", attempt.token)
+                            .put("endpoint", attempt.endpoint)
+                            .put("message", "Paired via " + attempt.endpoint));
+                    return;
                 }
-
-                @Override
-                public void onClosed(WebSocket ws, int code, String reason) {
-                    connectedKey = "";
-                    activeSocket = null;
-                }
-
-                @Override
-                public void onFailure(WebSocket ws, Throwable t, Response response) {
-                    errorRef.set("Could not reach TV at " + ip + ":" + port + " (" + t.getMessage() + ")");
-                    connectedKey = "";
-                    activeSocket = null;
-                    latch.countDown();
-                }
-            });
-
-            boolean completed = latch.await(15, TimeUnit.SECONDS);
-            if (!completed) {
-                call.resolve(new JSObject().put("ok", false)
-                        .put("message", "Timed out waiting for Allow popup on TV (" + ip + ")."));
-                return;
-            }
-            if (errorRef.get() != null) {
-                call.resolve(new JSObject().put("ok", false).put("message", errorRef.get()));
-                return;
+                errors.add(attempt.error);
             }
 
             call.resolve(new JSObject()
-                    .put("ok", true)
-                    .put("token", receivedToken.get())
-                    .put("message", "Paired with Samsung TV"));
+                    .put("ok", false)
+                    .put("message", String.join(" | ", errors)));
         } catch (Exception e) {
             call.resolve(new JSObject().put("ok", false).put("message", e.getMessage()));
         }
@@ -206,7 +329,11 @@ public class SamsungTvPlugin extends Plugin {
     @PluginMethod
     public void sendKey(PluginCall call) {
         String key = call.getString("key", "");
-        if (activeSocket == null) {
+        WebSocket socket;
+        synchronized (socketLock) {
+            socket = activeSocket;
+        }
+        if (socket == null) {
             call.resolve(new JSObject().put("ok", false).put("message", "Not connected to TV."));
             return;
         }
@@ -219,7 +346,7 @@ public class SamsungTvPlugin extends Plugin {
             JSONObject payload = new JSONObject()
                     .put("method", "ms.remote.control")
                     .put("params", params);
-            boolean sent = activeSocket.send(payload.toString());
+            boolean sent = socket.send(payload.toString());
             call.resolve(new JSObject().put("ok", sent).put("message", sent ? "Sent " + key : "Send failed"));
         } catch (Exception e) {
             call.resolve(new JSObject().put("ok", false).put("message", e.getMessage()));
@@ -229,7 +356,36 @@ public class SamsungTvPlugin extends Plugin {
     @PluginMethod
     public void launchApp(PluginCall call) {
         String appId = call.getString("appId", "");
-        if (activeSocket == null) {
+        WebSocket socket;
+        String ip;
+        synchronized (socketLock) {
+            socket = activeSocket;
+            ip = activeIp;
+        }
+
+        // Try Samsung Tizen REST API on port 8001 first (works reliably on 2020 FHD BASIC2)
+        if (ip != null && !ip.isEmpty()) {
+            try {
+                OkHttpClient restClient = new OkHttpClient.Builder()
+                        .connectTimeout(3, TimeUnit.SECONDS)
+                        .readTimeout(3, TimeUnit.SECONDS)
+                        .build();
+                Request req = new Request.Builder()
+                        .url("http://" + ip + ":8001/api/v2/applications/" + appId)
+                        .post(RequestBody.create(new byte[0], MediaType.parse("application/json")))
+                        .build();
+                try (Response resp = restClient.newCall(req).execute()) {
+                    if (resp.isSuccessful()) {
+                        call.resolve(new JSObject().put("ok", true).put("message", "Launched app " + appId));
+                        return;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Fall back to WebSocket launch below
+            }
+        }
+
+        if (socket == null) {
             call.resolve(new JSObject().put("ok", false).put("message", "Not connected to TV."));
             return;
         }
@@ -244,7 +400,7 @@ public class SamsungTvPlugin extends Plugin {
             JSONObject payload = new JSONObject()
                     .put("method", "ms.channel.emit")
                     .put("params", params);
-            boolean sent = activeSocket.send(payload.toString());
+            boolean sent = socket.send(payload.toString());
             call.resolve(new JSObject().put("ok", sent).put("message", sent ? "Launching app " + appId : "Launch failed"));
         } catch (Exception e) {
             call.resolve(new JSObject().put("ok", false).put("message", e.getMessage()));
@@ -259,7 +415,7 @@ public class SamsungTvPlugin extends Plugin {
             String[] hex = macStr.split("[:\\-]");
             if (hex.length != 6) {
                 call.resolve(new JSObject().put("ok", false)
-                        .put("message", "Add TV MAC address in Settings to use Wake-on-LAN."));
+                        .put("message", "Add TV MAC address in Settings for Wake-on-LAN."));
                 return;
             }
             byte[] macBytes = new byte[6];
