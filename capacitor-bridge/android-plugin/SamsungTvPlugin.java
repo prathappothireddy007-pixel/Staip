@@ -354,6 +354,62 @@ public class SamsungTvPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void sendText(PluginCall call) {
+        String text = call.getString("text", "");
+        boolean endInput = Boolean.TRUE.equals(call.getBoolean("end", false));
+        boolean submit = Boolean.TRUE.equals(call.getBoolean("submit", false));
+
+        WebSocket socket;
+        synchronized (socketLock) {
+            socket = activeSocket;
+        }
+        if (socket == null) {
+            call.resolve(new JSObject().put("ok", false).put("message", "Not connected to TV."));
+            return;
+        }
+
+        try {
+            String encoded = Base64.encodeToString(
+                    text.getBytes(StandardCharsets.UTF_8),
+                    Base64.NO_WRAP
+            );
+            JSONObject inputParams = new JSONObject()
+                    .put("Cmd", encoded)
+                    .put("DataOfCmd", "base64")
+                    .put("TypeOfRemote", "SendInputString");
+            JSONObject inputPayload = new JSONObject()
+                    .put("method", "ms.remote.control")
+                    .put("params", inputParams);
+            boolean sent = socket.send(inputPayload.toString());
+
+            if (sent && (endInput || submit)) {
+                Thread.sleep(75);
+                JSONObject endPayload = new JSONObject()
+                        .put("method", "ms.remote.control")
+                        .put("params", new JSONObject().put("TypeOfRemote", "SendInputEnd"));
+                socket.send(endPayload.toString());
+            }
+
+            if (sent && submit) {
+                Thread.sleep(90);
+                JSONObject enterPayload = new JSONObject()
+                        .put("method", "ms.remote.control")
+                        .put("params", new JSONObject()
+                                .put("Cmd", "Click")
+                                .put("DataOfCmd", "KEY_ENTER")
+                                .put("Option", "false")
+                                .put("TypeOfRemote", "SendRemoteKey"));
+                socket.send(enterPayload.toString());
+            }
+
+            String msg = submit ? "Submitted to TV" : endInput ? "Finished typing" : "Live synced";
+            call.resolve(new JSObject().put("ok", sent).put("message", sent ? msg : "Text send failed"));
+        } catch (Exception e) {
+            call.resolve(new JSObject().put("ok", false).put("message", e.getMessage()));
+        }
+    }
+
+    @PluginMethod
     public void launchApp(PluginCall call) {
         String appId = call.getString("appId", "");
         WebSocket socket;

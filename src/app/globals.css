@@ -1030,6 +1030,154 @@ button {
   transform: scale(0.98);
 }
 
+/* Live TV Keyboard */
+.icon-btn.active-accent {
+  color: var(--accent);
+  border-color: rgba(242, 107, 58, 0.45);
+}
+
+.tv-ime-preview {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(242, 107, 58, 0.18);
+  border: 1px solid rgba(242, 107, 58, 0.45);
+  font-family: var(--font-mono), monospace;
+  font-size: 10px;
+  color: var(--ink-primary);
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-sheet {
+  gap: 12px;
+}
+
+.kb-subtitle {
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.kb-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kb-live-pill {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono), monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.kb-live-pill.active {
+  color: var(--status-ok);
+  border-color: rgba(70, 185, 125, 0.35);
+}
+
+.kb-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+}
+
+.kb-live-pill.active .kb-live-dot {
+  background: var(--status-ok);
+  box-shadow: 0 0 6px rgba(70, 185, 125, 0.7);
+}
+
+.kb-input-wrap {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.kb-input {
+  flex: 1;
+  min-width: 0;
+  height: 46px;
+  padding: 0 14px;
+  border-radius: 12px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-strong);
+  font-size: 15px;
+  color: var(--ink-primary);
+  outline: none;
+}
+
+.kb-input:focus {
+  border-color: var(--accent);
+}
+
+.kb-mic-btn {
+  width: 46px;
+  height: 46px;
+  flex-shrink: 0;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  box-shadow: var(--shadow-button);
+}
+
+.kb-mic-btn.listening {
+  background: var(--accent);
+  color: #fff;
+}
+
+.kb-status {
+  font-family: var(--font-mono), monospace;
+  font-size: 11px;
+  color: var(--ink-secondary);
+  min-height: 16px;
+}
+
+.kb-status.ok {
+  color: var(--status-ok);
+}
+
+.kb-status.err {
+  color: var(--status-danger);
+}
+
+.kb-action-row {
+  display: grid;
+  grid-template-columns: 1fr 0.75fr 0.9fr 1.35fr;
+  gap: 8px;
+}
+
+.kb-btn {
+  height: 42px;
+  font-size: 11px;
+}
+
+.kb-submit-btn {
+  height: 42px;
+  font-size: 13px;
+}
+
+.kb-tip {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+
 /* Visually hidden helper */
 .sr-only {
   position: absolute;

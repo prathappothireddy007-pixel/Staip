@@ -53,6 +53,38 @@ export function buildTizenAppLaunchPayload(appId: string): string {
   });
 }
 
+function encodeBase64Utf8(value: string): string {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(value, "utf-8").toString("base64");
+  }
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+export function buildTizenTextPayload(text: string): string {
+  return JSON.stringify({
+    method: "ms.remote.control",
+    params: {
+      Cmd: encodeBase64Utf8(text),
+      DataOfCmd: "base64",
+      TypeOfRemote: "SendInputString",
+    },
+  });
+}
+
+export function buildTizenInputEndPayload(): string {
+  return JSON.stringify({
+    method: "ms.remote.control",
+    params: {
+      TypeOfRemote: "SendInputEnd",
+    },
+  });
+}
+
 export function expandActionToKeys(action: TvCommandAction): TizenKey[] {
   if (action.type === "key") {
     return Array.from({ length: action.repeat ?? 1 }, () => action.key);
@@ -77,6 +109,11 @@ interface CapacitorSamsungTvPlugin {
     token?: string;
   }): Promise<{ ok: boolean; token?: string; message?: string }>;
   sendKey(opts: { key: string }): Promise<{ ok: boolean; message?: string }>;
+  sendText?(opts: {
+    text: string;
+    end?: boolean;
+    submit?: boolean;
+  }): Promise<{ ok: boolean; message?: string }>;
   launchApp(opts: { appId: string }): Promise<{ ok: boolean; message?: string }>;
   wakeOnLan(opts: { mac: string; broadcastIp?: string }): Promise<{ ok: boolean; message?: string }>;
   listenVoice?(opts: { lang: string }): Promise<{ ok: boolean; text?: string; message?: string }>;
@@ -175,6 +212,65 @@ export async function dispatchToNativeTizen(
       ok: false,
       latencyMs: Math.round(performance.now() - started),
       message: err instanceof Error ? err.message : "TV transport failed",
+    };
+  }
+}
+
+export async function sendTextToNativeTizen(
+  text: string,
+  config: TvConnectionConfig,
+  options: { end?: boolean; submit?: boolean } = {}
+): Promise<TransportResponse> {
+  const started = performance.now();
+  const plugin = getNativeSamsungTvPlugin();
+
+  if (!plugin) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - started),
+      message: "Install SmartVoice v1.2 APK to type live onto your real TV.",
+    };
+  }
+
+  if (!plugin.sendText) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - started),
+      message: "Update to SmartVoice v1.2 APK to enable Live Keyboard.",
+    };
+  }
+
+  try {
+    const conn = await plugin.connect({
+      ip: config.tvIp,
+      port: config.tvPort,
+      name: config.deviceName,
+      token: config.pairingToken || undefined,
+    });
+    if (!conn.ok) {
+      return {
+        ok: false,
+        latencyMs: Math.round(performance.now() - started),
+        message: conn.message || "Could not connect to TV.",
+      };
+    }
+
+    const res = await plugin.sendText({
+      text,
+      end: options.end,
+      submit: options.submit,
+    });
+    return {
+      ok: res.ok,
+      latencyMs: Math.round(performance.now() - started),
+      message: res.message || (res.ok ? "Synced to TV" : "Text send failed"),
+      newToken: conn.token && conn.token !== config.pairingToken ? conn.token : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - started),
+      message: err instanceof Error ? err.message : "Live keyboard send failed",
     };
   }
 }

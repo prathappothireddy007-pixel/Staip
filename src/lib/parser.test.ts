@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { parseVoiceCommandRules } from "./parser.ts";
-import { buildTizenAppLaunchPayload, buildTizenWsKeyPayload, expandActionToKeys } from "./tv-transport.ts";
+import {
+  buildTizenAppLaunchPayload,
+  buildTizenInputEndPayload,
+  buildTizenTextPayload,
+  buildTizenWsKeyPayload,
+  expandActionToKeys,
+} from "./tv-transport.ts";
 
 test("English volume up with explicit count", () => {
   const res = parseVoiceCommandRules("volume up 4", "en-IN");
@@ -92,4 +98,19 @@ test("Tizen WebSocket payloads are valid JSON", () => {
   const appPayload = JSON.parse(buildTizenAppLaunchPayload("111299001912"));
   assert.equal(appPayload.method, "ms.channel.emit");
   assert.equal(appPayload.params.data.appId, "111299001912");
+});
+
+test("Tizen IME live keyboard payloads encode English and Telugu UTF-8", () => {
+  const tePayload = JSON.parse(buildTizenTextPayload("తెలుగు పాటలు"));
+  assert.equal(tePayload.method, "ms.remote.control");
+  assert.equal(tePayload.params.TypeOfRemote, "SendInputString");
+  assert.equal(tePayload.params.DataOfCmd, "base64");
+  assert.equal(
+    Buffer.from(tePayload.params.Cmd, "base64").toString("utf-8"),
+    "తెలుగు పాటలు"
+  );
+
+  const endPayload = JSON.parse(buildTizenInputEndPayload());
+  assert.equal(endPayload.method, "ms.remote.control");
+  assert.equal(endPayload.params.TypeOfRemote, "SendInputEnd");
 });

@@ -12,6 +12,7 @@ export interface SimulatedTvState {
   playing: boolean;
   lastKeyLabel: string;
   cursorHint: string;
+  typedText?: string;
 }
 
 export const INITIAL_SIM_TV_STATE: SimulatedTvState = {
@@ -24,6 +25,7 @@ export const INITIAL_SIM_TV_STATE: SimulatedTvState = {
   playing: true,
   lastKeyLabel: "READY",
   cursorHint: "Home Hub",
+  typedText: "",
 };
 
 interface TvSimulatorScreenProps {
@@ -74,6 +76,9 @@ export function TvSimulatorScreen({ state }: TvSimulatorScreenProps) {
               <div>
                 <div className="tv-app-name">{screenTitle}</div>
                 <div className="tv-app-sub">{screenSub}</div>
+                {state.typedText ? (
+                  <div className="tv-ime-preview">TV INPUT: {state.typedText}</div>
+                ) : null}
               </div>
               <div className="tv-play-state">
                 {state.muted ? "MUTED" : state.playing ? "PLAYING" : "PAUSED"}

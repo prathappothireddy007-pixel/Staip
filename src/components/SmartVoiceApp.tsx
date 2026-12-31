@@ -11,6 +11,7 @@ import {
   DEFAULT_TV_CONFIG,
   dispatchToNativeTizen,
   getNativeSamsungTvPlugin,
+  sendTextToNativeTizen,
   type TvConnectionConfig,
 } from "@/lib/tv-transport";
 import {
@@ -20,6 +21,7 @@ import {
 } from "./TvSimulatorScreen";
 import { RemotePad } from "./RemotePad";
 import { SettingsSheet } from "./SettingsSheet";
+import { KeyboardSheet } from "./KeyboardSheet";
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -193,6 +195,14 @@ export function SmartVoiceApp() {
   }>({ text: "Tap mic or try a quick English / Telugu phrase", tone: "idle" });
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [kbText, setKbText] = useState("");
+  const [kbLiveSync, setKbLiveSync] = useState(true);
+  const [kbStatus, setKbStatus] = useState<{ text: string; tone: "idle" | "ok" | "err" }>({
+    text: "Type with your phone keyboard — mirrors live to TV",
+    tone: "idle",
+  });
+  const [kbVoiceActive, setKbVoiceActive] = useState(false);
   const [aiAvailable, setAiAvailable] = useState<boolean | null>(null);
   const [lastLatency, setLastLatency] = useState<number | null>(null);
 
@@ -461,6 +471,127 @@ export function SmartVoiceApp() {
     });
   };
 
+  const handleKeyboardSend = useCallback(
+    async (text: string, opts: { end?: boolean; submit?: boolean } = {}) => {
+      if (config.mode === "simulator") {
+        setSimState((prev) => ({
+          ...prev,
+          typedText: text,
+          lastKeyLabel: opts.submit
+            ? "IME:SUBMIT"
+            : opts.end
+            ? "IME:DONE"
+            : text
+            ? "IME:LIVE"
+            : "IME:CLEAR",
+        }));
+        setKbStatus({
+          text: opts.submit
+            ? `Searched "${text || "(empty)"}" · simulator`
+            : opts.end
+            ? "Finished typing · simulator"
+            : text
+            ? `Live synced "${text}" · simulator`
+            : "Cleared TV input · simulator",
+          tone: "ok",
+        });
+        if (opts.submit && text.trim()) {
+          setHistory((prev) => [
+            {
+              id: `${Date.now()}-kb`,
+              phrase: `⌨ ${text}`,
+              summary: "Keyboard Search",
+              source: "keyboard",
+              ok: true,
+            },
+            ...prev.slice(0, 7),
+          ]);
+        }
+        return;
+      }
+
+      const result = await sendTextToNativeTizen(text, config, opts);
+      setLastLatency(result.latencyMs);
+      if (result.newToken) {
+        persistConfig({ ...config, pairingToken: result.newToken });
+      }
+      setKbStatus({
+        text: `${result.message} (${result.latencyMs}ms)`,
+        tone: result.ok ? "ok" : "err",
+      });
+      if (opts.submit && text.trim()) {
+        setHistory((prev) => [
+          {
+            id: `${Date.now()}-kb`,
+            phrase: `⌨ ${text}`,
+            summary: result.ok ? "Keyboard Search" : "Failed",
+            source: "keyboard",
+            ok: result.ok,
+          },
+          ...prev.slice(0, 7),
+        ]);
+      }
+    },
+    [config, persistConfig]
+  );
+
+  const handleKeyboardDictate = () => {
+    const voiceLang = lang === "te-IN" ? "te-IN" : "en-IN";
+    const nativePlugin = getNativeSamsungTvPlugin();
+    if (nativePlugin?.listenVoice) {
+      setKbVoiceActive(true);
+      setKbStatus({
+        text: voiceLang === "te-IN" ? "వింటున్నాను… (Dictating Telugu)" : "Listening… (Dictate text)",
+        tone: "idle",
+      });
+      void nativePlugin
+        .listenVoice({ lang: voiceLang })
+        .then((res) => {
+          setKbVoiceActive(false);
+          if (res.ok && res.text?.trim()) {
+            const spoken = res.text.trim();
+            setKbText(spoken);
+            if (!kbLiveSync) {
+              void handleKeyboardSend(spoken, { end: false, submit: false });
+            }
+          } else {
+            setKbStatus({ text: res.message || "No speech captured.", tone: "err" });
+          }
+        })
+        .catch(() => {
+          setKbVoiceActive(false);
+          setKbStatus({ text: "Voice dictation failed.", tone: "err" });
+        });
+      return;
+    }
+
+    const Ctor = getSpeechCtor();
+    if (!Ctor) {
+      setKbStatus({ text: "Mic unavailable here — type directly above.", tone: "err" });
+      return;
+    }
+    const recognition = new Ctor();
+    recognition.lang = voiceLang;
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+    setKbVoiceActive(true);
+    recognition.onresult = (event) => {
+      const spoken = event.results[0]?.[0]?.transcript?.trim();
+      if (spoken) {
+        setKbText(spoken);
+        if (!kbLiveSync) {
+          void handleKeyboardSend(spoken, { end: false, submit: false });
+        }
+      }
+    };
+    recognition.onerror = () => {
+      setKbVoiceActive(false);
+      setKbStatus({ text: "Mic permission denied or unavailable.", tone: "err" });
+    };
+    recognition.onend = () => setKbVoiceActive(false);
+    recognition.start();
+  };
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -486,6 +617,20 @@ export function SmartVoiceApp() {
           >
             <span className="mode-led" />
             {config.mode === "simulator" ? "Simulator" : "Real TV"}
+          </button>
+
+          <button
+            id="btn-keyboard"
+            type="button"
+            className={`icon-btn ${keyboardOpen ? "active-accent" : ""}`}
+            onClick={() => setKeyboardOpen(true)}
+            aria-label="Open live TV keyboard"
+            title="Live TV Keyboard"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="2" y="5" width="20" height="14" rx="2.5" />
+              <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" />
+            </svg>
           </button>
 
           <button
@@ -653,6 +798,21 @@ export function SmartVoiceApp() {
           aiAvailable={aiAvailable}
           onSave={persistConfig}
           onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {keyboardOpen && (
+        <KeyboardSheet
+          value={kbText}
+          onChange={setKbText}
+          liveSync={kbLiveSync}
+          onToggleLiveSync={() => setKbLiveSync((prev) => !prev)}
+          statusText={kbStatus.text}
+          statusTone={kbStatus.tone}
+          voiceActive={kbVoiceActive}
+          onDictate={handleKeyboardDictate}
+          onSend={(text, opts) => void handleKeyboardSend(text, opts)}
+          onClose={() => setKeyboardOpen(false)}
         />
       )}
     </main>
