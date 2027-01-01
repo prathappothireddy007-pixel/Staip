@@ -89,6 +89,14 @@ export interface TvAppDefinition {
   teluguLabel: string;
   /** Default Samsung Tizen app ID; override at runtime via ed.installedApp.get */
   defaultAppId: string;
+  /** Alternative known Tizen app IDs (e.g. pre-2020 vs 2020+ firmware) */
+  fallbackAppIds?: string[];
+  /** Case-insensitive substrings used to match ed.installedApp.get responses */
+  installedNameHints?: string[];
+  /** Search URL template with {q} placeholder for TV Browser fallback */
+  searchUrlTemplate?: string;
+  /** Whether SmartVoice can resolve and trigger direct in-app playback */
+  supportsDirectPlay?: boolean;
   accent: string;
 }
 
@@ -98,20 +106,29 @@ export const TV_APPS: Record<AppSlug, TvAppDefinition> = {
     label: "YouTube",
     teluguLabel: "యూట్యూబ్",
     defaultAppId: "111299001912",
+    installedNameHints: ["youtube"],
+    searchUrlTemplate: "https://www.youtube.com/results?search_query={q}",
+    supportsDirectPlay: true,
     accent: "#e5483e",
   },
   netflix: {
     slug: "netflix",
     label: "Netflix",
     teluguLabel: "నెట్‌ఫ్లిక్స్",
-    defaultAppId: "11101200001",
+    defaultAppId: "3201907018807",
+    fallbackAppIds: ["11101200001"],
+    installedNameHints: ["netflix"],
+    searchUrlTemplate: "https://www.netflix.com/search?q={q}",
     accent: "#d9382e",
   },
   prime: {
     slug: "prime",
     label: "Prime Video",
     teluguLabel: "ప్రైమ్ వీడియో",
-    defaultAppId: "3201512006785",
+    defaultAppId: "3201910019365",
+    fallbackAppIds: ["3201512006785"],
+    installedNameHints: ["prime video", "amazon prime", "prime"],
+    searchUrlTemplate: "https://www.primevideo.com/search?phrase={q}",
     accent: "#2d8fd5",
   },
   hotstar: {
@@ -119,13 +136,17 @@ export const TV_APPS: Record<AppSlug, TvAppDefinition> = {
     label: "JioHotstar",
     teluguLabel: "హాట్‌స్టార్",
     defaultAppId: "3201909019271",
+    installedNameHints: ["jiohotstar", "hotstar", "disney"],
+    searchUrlTemplate: "https://www.hotstar.com/in/explore?search_query={q}",
     accent: "#2b6cb0",
   },
   sonyliv: {
     slug: "sonyliv",
     label: "Sony LIV",
     teluguLabel: "సోనీ లివ్",
-    defaultAppId: "3201907018807",
+    defaultAppId: "",
+    installedNameHints: ["sonyliv", "sony liv", "sony"],
+    searchUrlTemplate: "https://www.sonyliv.com/search?q={q}",
     accent: "#d97706",
   },
   zee5: {
@@ -133,13 +154,17 @@ export const TV_APPS: Record<AppSlug, TvAppDefinition> = {
     label: "ZEE5",
     teluguLabel: "జీ5",
     defaultAppId: "3201806016390",
+    installedNameHints: ["zee5", "zee 5"],
+    searchUrlTemplate: "https://www.zee5.com/search?q={q}",
     accent: "#c27803",
   },
   sunnxt: {
     slug: "sunnxt",
     label: "Sun NXT",
     teluguLabel: "సన్ ఎన్ఎక్స్టీ",
-    defaultAppId: "3201910019365",
+    defaultAppId: "",
+    installedNameHints: ["sunnxt", "sun nxt", "sun next"],
+    searchUrlTemplate: "https://www.sunnxt.com/search?q={q}",
     accent: "#dd6b20",
   },
   aha: {
@@ -147,6 +172,8 @@ export const TV_APPS: Record<AppSlug, TvAppDefinition> = {
     label: "aha",
     teluguLabel: "ఆహా",
     defaultAppId: "3202006021162",
+    installedNameHints: ["aha"],
+    searchUrlTemplate: "https://www.aha.video/search?q={q}",
     accent: "#ea580c",
   },
   browser: {
@@ -154,6 +181,8 @@ export const TV_APPS: Record<AppSlug, TvAppDefinition> = {
     label: "Internet",
     teluguLabel: "బ్రౌజర్",
     defaultAppId: "org.tizen.browser",
+    installedNameHints: ["internet", "browser"],
+    searchUrlTemplate: "https://www.google.com/search?q={q}",
     accent: "#4b89dc",
   },
   tvplus: {
@@ -161,13 +190,32 @@ export const TV_APPS: Record<AppSlug, TvAppDefinition> = {
     label: "Samsung TV Plus",
     teluguLabel: "టీవీ ప్లస్",
     defaultAppId: "3201901017640",
+    installedNameHints: ["tv plus", "samsung tv plus"],
     accent: "#718096",
   },
 };
 
+export function getAppCandidateIds(app: AppSlug): string[] {
+  const def = TV_APPS[app];
+  const ids = [def.defaultAppId, ...(def.fallbackAppIds ?? [])]
+    .map((id) => id.trim())
+    .filter(Boolean);
+  return Array.from(new Set(ids));
+}
+
+export function buildAppSearchUrl(app: AppSlug, query: string): string {
+  const def = TV_APPS[app];
+  const cleaned = query.trim();
+  if (def.searchUrlTemplate) {
+    return def.searchUrlTemplate.replace("{q}", encodeURIComponent(cleaned));
+  }
+  return `https://www.google.com/search?q=${encodeURIComponent(`${def.label} ${cleaned}`)}`;
+}
+
 export type TvCommandAction =
   | { type: "key"; key: TizenKey; repeat?: number; label: string }
   | { type: "launch_app"; app: AppSlug; appId: string; label: string }
+  | { type: "play_in_app"; app: AppSlug; appId: string; query: string; label: string }
   | { type: "channel_number"; channel: string; label: string }
   | { type: "wake"; label: string }
   | { type: "power_off"; label: string };
@@ -189,6 +237,8 @@ export const QUICK_PHRASE_SUGGESTIONS: Array<{
   phrase: string;
   lang: "en-IN" | "te-IN";
 }> = [
+  { label: "YT Play", phrase: "play attention in youtube", lang: "en-IN" },
+  { label: "Hotstar", phrase: "play salaar in hotstar", lang: "en-IN" },
   { label: "Vol +3", phrase: "sound penchu 3", lang: "en-IN" },
   { label: "Vol -", phrase: "వాల్యూమ్ తగ్గించు", lang: "te-IN" },
   { label: "Mute", phrase: "mute cheyyi", lang: "en-IN" },

@@ -13,6 +13,7 @@ export interface SimulatedTvState {
   lastKeyLabel: string;
   cursorHint: string;
   typedText?: string;
+  nowPlaying?: string;
 }
 
 export const INITIAL_SIM_TV_STATE: SimulatedTvState = {
@@ -26,6 +27,7 @@ export const INITIAL_SIM_TV_STATE: SimulatedTvState = {
   lastKeyLabel: "READY",
   cursorHint: "Home Hub",
   typedText: "",
+  nowPlaying: "",
 };
 
 interface TvSimulatorScreenProps {
@@ -42,7 +44,9 @@ export function TvSimulatorScreen({ state }: TvSimulatorScreenProps) {
     ? `Channel ${state.channel}`
     : "Smart Hub";
 
-  const screenSub = appInfo
+  const screenSub = state.nowPlaying
+    ? state.nowPlaying
+    : appInfo
     ? `${appInfo.teluguLabel} · Running on Tizen`
     : state.activeApp === "livetv"
     ? `${state.source} · Full HD`

@@ -140,6 +140,141 @@ function hasAny(text: string, patterns: RegExp[]): boolean {
   return patterns.some((pattern) => pattern.test(text));
 }
 
+function findAppAlias(text: string): { slug: AppSlug; index: number; end: number } | null {
+  for (const alias of APP_ALIASES) {
+    for (const pattern of alias.patterns) {
+      const m = pattern.exec(text);
+      if (m && typeof m.index === "number") {
+        return { slug: alias.slug, index: m.index, end: m.index + m[0].length };
+      }
+    }
+  }
+  return null;
+}
+
+function cleanMediaQuery(raw: string): string {
+  let q = raw
+    .replace(/^[\s,.:;!?'"“”‘’\-–—]+/, "")
+    .replace(/[\s,.:;!?'"“”‘’\-–—]+$/, "")
+    // Leading Telugu locative / English prepositions & verbs
+    .replace(/^(?:‌లోను|‌లో|లోను|లో|lo|in|on|from|into|inside|via|using|with|app|and|then|to|for)\b\s*/iu, "")
+    .replace(/^(?:please|pls|kindly|hey|can you|could you)\s+/iu, "")
+    .replace(
+      /^(?:play|search\s+for|search|watch|find|show\s+me|show|put|stream|open|launch|start|run|listen\s+to|listen)\s+/iu,
+      ""
+    )
+    .replace(/^(?:the\s+)?(?:video|song|movie|show|trailer|episode|clip)\s+(?:of|called|named)\s+/iu, "")
+    .replace(/^(?:ప్లే\s*(?:చేయి|చేయండి|చెయ్యి)?|సెర్చ్\s*(?:చేయి|చేయండి|చెయ్యి)?|చూపించు|పెట్టు|పెట్టండి|వెతుకు)\s+/u, "")
+    // Trailing Telugu / Tenglish / English action verbs & prepositions
+    .replace(
+      /\s+(?:in|on|from|into|inside|via|using|at|by|through|please|pls|right now|now|for me)$/iu,
+      ""
+    )
+    .replace(
+      /\s+(?:play\s*(?:cheyyi|chey|chei|cheyi|cheyandi|chesi)?|search\s*(?:cheyyi|chey|chei|cheyi|cheyandi|chesi)?|watch\s*(?:cheyyi|chey|cheyandi)?|open\s*(?:cheyyi|chey|chei|cheyi|cheyandi)?|pettu|pettandi|veyi|veiyyi|veyyandi|chupinchu|chupinchandi|chudu|chudandi|kottu|vetuku)$/iu,
+      ""
+    )
+    .replace(
+      /\s*(?:ప్లే\s*(?:చేయి|చేయండి|చెయ్యి)|సెర్చ్\s*(?:చేయి|చేయండి|చెయ్యి)|ఓపెన్\s*(?:చేయి|చేయండి|చెయ్యి)|చూపించు|చూపించండి|పెట్టు|పెట్టండి|వేయి|వెతుకు|చూడు)$/u,
+      ""
+    )
+    .replace(/^[\s,.:;!?'"“”‘’\-–—]+/, "")
+    .replace(/[\s,.:;!?'"“”‘’\-–—]+$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // Strip a second trailing verb/preposition layer (e.g. "attention song play in")
+  q = q
+    .replace(/\s+(?:in|on|from|via|using|at|for|please|pls)$/iu, "")
+    .replace(/^(?:please|pls|play|search\s+for|search|watch|find|show)\s+/iu, "")
+    .trim();
+
+  return q;
+}
+
+const ONLY_APP_FILLER_RE =
+  /^(?:open|launch|start|run|close|exit|app|tv|me|please|pls|cheyyi|chey|chei|cheyi|cheyandi|pettu|pettandi|veyi|lo|in|on|ఓపెన్|తెరువు|చేయి|చేయండి|చెయ్యి|పెట్టు|పెట్టండి|ప్లీజ్|లో|యాప్|టీవీ|\s)+$/iu;
+
+const MEDIA_INTENT_RE =
+  /(?:\b(?:play|search|watch|find|show|stream|put|listen|pettu|pettandi|veyi|veiyyi|chupinchu|chupinchandi|vetuku|kottu)\b|ప్లే|సెర్చ్|పెట్టు|పెట్టండి|చూపించు|చూపించండి|వేయి|వెతుకు|చూడు)/iu;
+
+const TELUGU_LO_SUFFIX_RE = /^(?:‌లోను|‌లో|లోను|లో|lo\b)/iu;
+
+function parsePlayInApp(text: string): TvCommandAction | null {
+  const cleanedText = text.trim();
+  if (!cleanedText) return null;
+
+  // Do not hijack plain app launch or power/volume/mute commands
+  const alias = findAppAlias(cleanedText);
+  if (!alias) return null;
+
+  const before = cleanedText.slice(0, alias.index).trim();
+  const after = cleanedText.slice(alias.end).trim();
+
+  // Pattern A: "play attention in youtube", "search salaar on hotstar", "open ... play attention in youtube"
+  const trailingAppPreposition = /(?:^|\s)(?:in|on|from|via|into|inside|through|lo|లో|‌లో)$/iu.test(
+    before
+  );
+
+  let rawQuery = "";
+  let matched = false;
+
+  if (trailingAppPreposition && !after && MEDIA_INTENT_RE.test(before)) {
+    rawQuery = before;
+    matched = true;
+  } else if (
+    // Pattern B: "open youtube and play attention", "in hotstar play salaar", "youtube lo attention pettu", "యూట్యూబ్‌లో అటెన్షన్ ప్లే చేయి"
+    (TELUGU_LO_SUFFIX_RE.test(after) ||
+      /^(?:and\s+|then\s+|chesi\s+|మరియు\s+|తర్వాత\s+|చేసి\s+)/iu.test(after) ||
+      /^(?:play|search|watch|find|show|stream|put|listen|ప్లే|సెర్చ్|వెతుకు)\b/iu.test(after) ||
+      /(?:in|on|from|inside)$/iu.test(before)) &&
+    after.length > 0 &&
+    (MEDIA_INTENT_RE.test(cleanedText) || TELUGU_LO_SUFFIX_RE.test(after))
+  ) {
+    // Prefer the query part after the app name, stripping leading connector / Telugu locative
+    const strippedAfter = after
+      .replace(/^(?:‌లోను|‌లో|లోను|లో)\s*/u, "")
+      .replace(/^(?:lo|and|then|chesi|మరియు|తర్వాత|చేసి)\s+/iu, "")
+      .trim();
+    if (strippedAfter && !ONLY_APP_FILLER_RE.test(strippedAfter)) {
+      rawQuery = strippedAfter;
+      matched = true;
+    }
+  } else if (before && after && MEDIA_INTENT_RE.test(before)) {
+    // Pattern C: "play attention in youtube please" / "search rrr on youtube now"
+    const cleanAfter = after.replace(/[\s,.:;!?]+/g, " ").trim().toLowerCase();
+    if (
+      /^(?:please|pls|now|right now|cheyyi|chey|chei|cheyi|cheyandi|pettu|pettandi|veyi|veiyyi|chupinchu|ప్లే చేయి|పెట్టు|సెర్చ్ చేయి|ప్లీజ్)$/.test(
+        cleanAfter
+      )
+    ) {
+      rawQuery = before;
+      matched = true;
+    }
+  }
+
+  if (!matched) return null;
+
+  const query = cleanMediaQuery(rawQuery);
+  if (!query || query.length < 2 || ONLY_APP_FILLER_RE.test(query)) {
+    return null;
+  }
+
+  // Avoid matching pure volume/channel phrases that happened to contain an app word
+  if (/(?:\bvolume\b|\bsound\b|\bchannel\b|\bpower\s+off\b|\bmute\b)/i.test(query)) {
+    return null;
+  }
+
+  const def = TV_APPS[alias.slug];
+  return {
+    type: "play_in_app",
+    app: def.slug,
+    appId: def.defaultAppId,
+    query: query.slice(0, 120),
+    label: `Play "${query.slice(0, 60)}" in ${def.label}`,
+  };
+}
+
 function parseSingleSegment(segment: string): TvCommandAction | null {
   const text = segment.trim();
   if (!text) return null;
@@ -286,7 +421,13 @@ function parseSingleSegment(segment: string): TvCommandAction | null {
     };
   }
 
-  // 9. App launch (YouTube, Netflix, Prime, Hotstar, SonyLIV, ZEE5, aha, etc.)
+  // 9. Play / search specific content inside an app (e.g. "play attention in youtube")
+  const playInApp = parsePlayInApp(text);
+  if (playInApp) {
+    return playInApp;
+  }
+
+  // 10. App launch (YouTube, Netflix, Prime, Hotstar, SonyLIV, ZEE5, aha, etc.)
   for (const alias of APP_ALIASES) {
     if (alias.patterns.some((p) => p.test(text))) {
       const def = TV_APPS[alias.slug];
@@ -424,6 +565,30 @@ export function parseVoiceCommandRules(
       explanation: "Speak or type a command like \"sound penchu\" or \"యూట్యూబ్ ఓపెన్ చేయి\".",
       actions: [],
     };
+  }
+
+  // Keep "open youtube and play attention" intact instead of splitting on "and"
+  if (
+    /^(?:open|launch|go\s+to|start)?\s*.+?\s+(?:and|then)\s+(?:play|search|watch|find|show|stream|put|listen)\b/iu.test(
+      normalizedText
+    ) &&
+    !/^(?:mute|unmute|vol|volume|sound|channel|ch|home|back|exit|power|turn\s+off|turn\s+on)\b/iu.test(
+      normalizedText
+    )
+  ) {
+    const wholePlayInApp = parsePlayInApp(normalizedText);
+    if (wholePlayInApp) {
+      return {
+        ok: true,
+        rawText,
+        normalizedText,
+        source: "rules",
+        confidence: 0.96,
+        languageHint,
+        explanation: wholePlayInApp.label,
+        actions: [wholePlayInApp],
+      };
+    }
   }
 
   const segments = splitChainedCommands(normalizedText);

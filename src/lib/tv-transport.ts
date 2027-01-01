@@ -1,4 +1,4 @@
-import { type TizenKey, type TvCommandAction } from "./commands.ts";
+import { getAppCandidateIds, TV_APPS, type TizenKey, type TvCommandAction } from "./commands.ts";
 
 export type TransportMode = "simulator" | "capacitor-tizen";
 
@@ -115,7 +115,15 @@ interface CapacitorSamsungTvPlugin {
   }): Promise<{ ok: boolean; message?: string; imeActive?: boolean; lastEvent?: string }>;
   openUrl?(opts: { url: string }): Promise<{ ok: boolean; message?: string }>;
   getImeState?(): Promise<{ ok: boolean; imeActive?: boolean; lastEvent?: string; connected?: boolean }>;
-  launchApp(opts: { appId: string }): Promise<{ ok: boolean; message?: string }>;
+  launchApp(opts: {
+    appId: string;
+    appIds?: string[];
+    nameHints?: string[];
+  }): Promise<{ ok: boolean; appId?: string; method?: string; message?: string }>;
+  playYouTube?(opts: {
+    videoId: string;
+    mode?: "auto" | "dial" | "ws_deeplink";
+  }): Promise<{ ok: boolean; method?: string; videoId?: string; mayNeedConfirm?: boolean; message?: string }>;
   wakeOnLan(opts: { mac: string; broadcastIp?: string }): Promise<{ ok: boolean; message?: string }>;
   listenVoice?(opts: { lang: string }): Promise<{ ok: boolean; text?: string; message?: string }>;
 }
@@ -191,7 +199,21 @@ export async function dispatchToNativeTizen(
 
       for (const action of nonWakeActions) {
         if (action.type === "launch_app") {
-          await plugin.launchApp({ appId: action.appId });
+          const def = TV_APPS[action.app];
+          const appIds = getAppCandidateIds(action.app);
+          const launchRes = await plugin.launchApp({
+            appId: action.appId || appIds[0] || "",
+            appIds,
+            nameHints: def?.installedNameHints,
+          });
+          if (!launchRes.ok) {
+            return {
+              ok: false,
+              latencyMs: Math.round(performance.now() - started),
+              message: launchRes.message || `Could not launch ${def?.label ?? action.app}`,
+              newToken,
+            };
+          }
         } else {
           const keys = expandActionToKeys(action);
           for (const key of keys) {
@@ -319,3 +341,52 @@ export async function openUrlOnNativeTizen(
     };
   }
 }
+
+export async function playYouTubeOnNativeTizen(
+  videoId: string,
+  config: TvConnectionConfig,
+  mode: "auto" | "dial" | "ws_deeplink" = "auto"
+): Promise<TransportResponse & { method?: string }> {
+  const started = performance.now();
+  const plugin = getNativeSamsungTvPlugin();
+
+  if (!plugin?.playYouTube) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - started),
+      message: "Update to SmartVoice v1.4 APK to play videos directly inside the YouTube TV app.",
+    };
+  }
+
+  try {
+    const conn = await plugin.connect({
+      ip: config.tvIp,
+      port: config.tvPort,
+      name: config.deviceName,
+      token: config.pairingToken || undefined,
+    });
+    if (!conn.ok) {
+      return {
+        ok: false,
+        latencyMs: Math.round(performance.now() - started),
+        message: conn.message || "Could not connect to TV.",
+      };
+    }
+
+    const res = await plugin.playYouTube({ videoId, mode });
+    return {
+      ok: res.ok,
+      method: res.method,
+      latencyMs: Math.round(performance.now() - started),
+      message: res.message || (res.ok ? "Launched YouTube video" : "YouTube launch failed"),
+      newToken: conn.token && conn.token !== config.pairingToken ? conn.token : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Math.round(performance.now() - started),
+      message: err instanceof Error ? err.message : "Failed to play YouTube video on TV",
+    };
+  }
+}
+

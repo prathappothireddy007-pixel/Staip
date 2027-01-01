@@ -12,6 +12,7 @@ interface GeminiActionCandidate {
   key?: string;
   repeat?: number;
   app?: string;
+  query?: string;
   channel?: string;
   label?: string;
 }
@@ -34,6 +35,22 @@ function sanitizeActions(candidates: unknown): TvCommandAction[] {
         key: c.key as TizenKey,
         repeat,
         label: typeof c.label === "string" && c.label.trim() ? c.label.trim() : c.key,
+      });
+    } else if (
+      c.type === "play_in_app" &&
+      typeof c.app === "string" &&
+      c.app in TV_APPS &&
+      typeof c.query === "string" &&
+      c.query.trim().length > 0
+    ) {
+      const def = TV_APPS[c.app as AppSlug];
+      const query = c.query.trim().slice(0, 120);
+      safe.push({
+        type: "play_in_app",
+        app: def.slug,
+        appId: def.defaultAppId,
+        query,
+        label: `Play "${query}" in ${def.label}`,
       });
     } else if (c.type === "launch_app" && typeof c.app === "string" && c.app in TV_APPS) {
       const def = TV_APPS[c.app as AppSlug];
@@ -83,12 +100,16 @@ export async function parseWithGeminiFallback(
     `- {\"type\":\"key\",\"key\":\"<KEY>\",\"repeat\":1..10,\"label\":\"short label\"} where KEY is one of: ${Array.from(
       ALLOWED_TIZEN_KEYS
     ).join(", ")}`,
+    `- {\"type\":\"play_in_app\",\"app\":\"<slug>\",\"query\":\"<search title or song>\",\"label\":\"Play query in App\"} where slug is one of: ${Object.keys(
+      TV_APPS
+    ).join(", ")}`,
     `- {\"type\":\"launch_app\",\"app\":\"<slug>\",\"label\":\"Open App\"} where slug is one of: ${Object.keys(
       TV_APPS
     ).join(", ")}`,
     "- {\"type\":\"channel_number\",\"channel\":\"105\",\"label\":\"Channel 105\"}",
     "- {\"type\":\"power_off\",\"label\":\"Power Off\"}",
     "- {\"type\":\"wake\",\"label\":\"Wake / Power On\"}",
+    "If the user says to play/search/watch a specific video, song, movie, or show inside an app, use play_in_app instead of launch_app.",
     "If the request is unrelated to TV control, return {\"explanation\":\"Not a TV command\",\"actions\":[]}.",
   ].join("\n");
 

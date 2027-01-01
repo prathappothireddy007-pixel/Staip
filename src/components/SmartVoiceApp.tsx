@@ -2,7 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  buildAppSearchUrl,
   QUICK_PHRASE_SUGGESTIONS,
+  TV_APPS,
+  type AppSlug,
   type ParseResult,
   type TizenKey,
   type TvCommandAction,
@@ -13,6 +16,7 @@ import {
   dispatchToNativeTizen,
   getNativeSamsungTvPlugin,
   openUrlOnNativeTizen,
+  playYouTubeOnNativeTizen,
   sendTextToNativeTizen,
   type TvConnectionConfig,
 } from "@/lib/tv-transport";
@@ -64,6 +68,27 @@ interface HistoryEntry {
   ok: boolean;
 }
 
+interface MediaMatch {
+  videoId: string;
+  title: string;
+  channel?: string;
+  duration?: string;
+}
+
+interface MediaCardState {
+  app: AppSlug;
+  appLabel: string;
+  query: string;
+  videoId?: string | null;
+  title?: string | null;
+  channel?: string | null;
+  duration?: string | null;
+  results: MediaMatch[];
+  searchUrl: string;
+  method?: string;
+  note: string;
+}
+
 const STORAGE_KEY = "smartvoice.tv.config.v1";
 
 function getSpeechCtor(): SpeechRecognitionCtor | null {
@@ -83,13 +108,24 @@ function applyActionToSimulator(
     return { ...prev, powerOn: true, lastKeyLabel: "WAKE / WOL" };
   }
   if (action.type === "power_off") {
-    return { ...prev, powerOn: false, lastKeyLabel: "KEY_POWER" };
+    return { ...prev, powerOn: false, nowPlaying: "", lastKeyLabel: "KEY_POWER" };
   }
   if (action.type === "key" && action.key === "KEY_POWER") {
-    return { ...prev, powerOn: !prev.powerOn, lastKeyLabel: "KEY_POWER" };
+    return { ...prev, powerOn: !prev.powerOn, nowPlaying: "", lastKeyLabel: "KEY_POWER" };
   }
   if (!prev.powerOn) {
     return { ...prev, lastKeyLabel: "TV OFF" };
+  }
+
+  if (action.type === "play_in_app") {
+    return {
+      ...prev,
+      activeApp: action.app,
+      playing: true,
+      nowPlaying: `Searching: ${action.query}`,
+      lastKeyLabel: `PLAY:${action.app.toUpperCase()}`,
+      cursorHint: action.label,
+    };
   }
 
   if (action.type === "launch_app") {
@@ -97,6 +133,7 @@ function applyActionToSimulator(
       ...prev,
       activeApp: action.app,
       playing: true,
+      nowPlaying: "",
       lastKeyLabel: `APP:${action.app.toUpperCase()}`,
       cursorHint: action.label,
     };
@@ -109,6 +146,7 @@ function applyActionToSimulator(
       activeApp: "livetv",
       channel: ch,
       playing: true,
+      nowPlaying: "",
       lastKeyLabel: `CH ${ch}`,
     };
   }
@@ -149,6 +187,7 @@ function applyActionToSimulator(
       return {
         ...prev,
         activeApp: "home",
+        nowPlaying: "",
         cursorHint: "Home Hub",
         lastKeyLabel: "KEY_HOME",
       };
@@ -162,7 +201,7 @@ function applyActionToSimulator(
     case "KEY_SOURCE": {
       const order: SimulatedTvState["source"][] = ["Live TV", "HDMI 1", "HDMI 2"];
       const next = order[(order.indexOf(prev.source) + 1) % order.length];
-      return { ...prev, source: next, activeApp: "livetv", lastKeyLabel: `SRC:${next}` };
+      return { ...prev, source: next, activeApp: "livetv", nowPlaying: "", lastKeyLabel: `SRC:${next}` };
     }
     case "KEY_PLAY":
       return { ...prev, playing: true, lastKeyLabel: "KEY_PLAY" };
@@ -196,6 +235,7 @@ export function SmartVoiceApp() {
     tone: "idle" | "ok" | "err";
   }>({ text: "Tap mic or try a quick English / Telugu phrase", tone: "idle" });
   const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [mediaCard, setMediaCard] = useState<MediaCardState | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [kbText, setKbText] = useState("");
@@ -241,47 +281,256 @@ export function SmartVoiceApp() {
     }
   }, []);
 
-  const executeActions = useCallback(
-    async (actions: TvCommandAction[], phraseLabel: string, sourceLabel: string) => {
-      if (config.mode === "simulator") {
-        setSimState((prev) => actions.reduce(applyActionToSimulator, prev));
-        setLastLatency(12);
-        const summary = actions.map((a) => a.label).join(" → ");
-        setFeedback({ text: `${summary} · simulator`, tone: "ok" });
-        setHistory((prev) => [
-          {
-            id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            phrase: phraseLabel,
-            summary,
-            source: sourceLabel,
-            ok: true,
-          },
-          ...prev.slice(0, 7),
-        ]);
-        return;
-      }
-
-      const result = await dispatchToNativeTizen(actions, config);
-      setLastLatency(result.latencyMs);
-      if (result.newToken) {
-        persistConfig({ ...config, pairingToken: result.newToken });
-      }
-      setFeedback({
-        text: `${result.message} (${result.latencyMs}ms)`,
-        tone: result.ok ? "ok" : "err",
-      });
+  const pushHistory = useCallback(
+    (phrase: string, summary: string, source: string, ok: boolean) => {
       setHistory((prev) => [
         {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          phrase: phraseLabel,
-          summary: result.ok ? actions.map((a) => a.label).join(" → ") : "Failed",
-          source: sourceLabel,
-          ok: result.ok,
+          phrase,
+          summary,
+          source,
+          ok,
         },
         ...prev.slice(0, 7),
       ]);
     },
-    [config, persistConfig]
+    []
+  );
+
+  const executePlayInApp = useCallback(
+    async (
+      action: Extract<TvCommandAction, { type: "play_in_app" }>,
+      phraseLabel: string,
+      sourceLabel: string
+    ) => {
+      const def = TV_APPS[action.app];
+      const fallbackUrl = buildAppSearchUrl(action.app, action.query);
+
+      if (action.app === "youtube") {
+        setFeedback({ text: `Searching YouTube for "${action.query}"…`, tone: "idle" });
+        let data: {
+          ok?: boolean;
+          videoId?: string | null;
+          title?: string | null;
+          channel?: string | null;
+          duration?: string | null;
+          results?: MediaMatch[];
+          searchUrl?: string;
+          note?: string;
+        } = {};
+
+        try {
+          const res = await fetch(
+            `/api/media-search?app=youtube&q=${encodeURIComponent(action.query)}`
+          );
+          if (res.ok) {
+            data = await res.json();
+          }
+        } catch {
+          // Network failure handled below with browser search fallback
+        }
+
+        const searchUrl = data.searchUrl || fallbackUrl;
+        const results = Array.isArray(data.results) ? data.results : [];
+        const videoId = data.videoId ?? results[0]?.videoId ?? null;
+        const title = data.title ?? results[0]?.title ?? null;
+
+        if (!videoId) {
+          setMediaCard({
+            app: "youtube",
+            appLabel: def.label,
+            query: action.query,
+            videoId: null,
+            title: null,
+            results: [],
+            searchUrl,
+            note:
+              data.note ||
+              "Could not resolve a direct YouTube video ID — tap YT in Browser to search on TV.",
+          });
+          setFeedback({ text: `No direct video match — use YT in Browser fallback`, tone: "err" });
+          pushHistory(phraseLabel, `YT fallback: ${action.query}`, sourceLabel, false);
+          return;
+        }
+
+        if (config.mode === "simulator") {
+          setSimState((prev) => ({
+            ...prev,
+            powerOn: true,
+            activeApp: "youtube",
+            playing: true,
+            nowPlaying: `▶ ${title || action.query}`,
+            lastKeyLabel: `YT:${videoId}`,
+            cursorHint: `Playing "${action.query}"`,
+          }));
+          setLastLatency(18);
+          setMediaCard({
+            app: "youtube",
+            appLabel: def.label,
+            query: action.query,
+            videoId,
+            title,
+            channel: data.channel ?? results[0]?.channel ?? null,
+            duration: data.duration ?? results[0]?.duration ?? null,
+            results,
+            searchUrl,
+            method: "simulator",
+            note: "Matched top YouTube video (Simulator preview).",
+          });
+          setFeedback({ text: `Playing "${title || action.query}" in YouTube · simulator`, tone: "ok" });
+          pushHistory(phraseLabel, `YT ▶ ${title || action.query}`, sourceLabel, true);
+          return;
+        }
+
+        const playRes = await playYouTubeOnNativeTizen(videoId, config, "auto");
+        setLastLatency(playRes.latencyMs);
+        if (playRes.newToken) {
+          persistConfig({ ...config, pairingToken: playRes.newToken });
+        }
+        setMediaCard({
+          app: "youtube",
+          appLabel: def.label,
+          query: action.query,
+          videoId,
+          title,
+          channel: data.channel ?? results[0]?.channel ?? null,
+          duration: data.duration ?? results[0]?.duration ?? null,
+          results,
+          searchUrl,
+          method: playRes.method,
+          note: playRes.ok
+            ? `${playRes.message} · Method: ${playRes.method === "dial" ? "DIAL" : "Deep Link"}.`
+            : playRes.message,
+        });
+        setFeedback({
+          text: `${playRes.message} (${playRes.latencyMs}ms)`,
+          tone: playRes.ok ? "ok" : "err",
+        });
+        pushHistory(
+          phraseLabel,
+          playRes.ok ? `YT ▶ ${title || action.query}` : "YT play failed",
+          sourceLabel,
+          playRes.ok
+        );
+        return;
+      }
+
+      // Other OTT apps (JioHotstar, Netflix, Prime Video, Sony LIV, ZEE5, Sun NXT, aha)
+      // Samsung Tizen blocks external apps from passing search/autoplay queries into these apps.
+      const note = `${def.label} on Samsung Tizen doesn't allow external in-app search/autoplay. Opened ${def.label} — tap below to search in TV Browser instead.`;
+
+      if (config.mode === "simulator") {
+        setSimState((prev) => ({
+          ...prev,
+          powerOn: true,
+          activeApp: action.app,
+          playing: true,
+          nowPlaying: `Opened ${def.label} (Search: "${action.query}")`,
+          lastKeyLabel: `APP:${action.app.toUpperCase()}`,
+          cursorHint: `Opened ${def.label}`,
+        }));
+        setLastLatency(12);
+        setMediaCard({
+          app: action.app,
+          appLabel: def.label,
+          query: action.query,
+          results: [],
+          searchUrl: fallbackUrl,
+          note,
+        });
+        setFeedback({
+          text: `Opened ${def.label} · use TV Browser button to search "${action.query}"`,
+          tone: "ok",
+        });
+        pushHistory(phraseLabel, `Open ${def.label} (+ search link)`, sourceLabel, true);
+        return;
+      }
+
+      const launchRes = await dispatchToNativeTizen(
+        [{ type: "launch_app", app: action.app, appId: action.appId, label: `Open ${def.label}` }],
+        config
+      );
+      setLastLatency(launchRes.latencyMs);
+      if (launchRes.newToken) {
+        persistConfig({ ...config, pairingToken: launchRes.newToken });
+      }
+      setMediaCard({
+        app: action.app,
+        appLabel: def.label,
+        query: action.query,
+        results: [],
+        searchUrl: fallbackUrl,
+        note: launchRes.ok
+          ? note
+          : `${launchRes.message} — tap below to search "${action.query}" in TV Browser.`,
+      });
+      setFeedback({
+        text: launchRes.ok
+          ? `Opened ${def.label} (${launchRes.latencyMs}ms) · Browser search ready below`
+          : `${launchRes.message} (${launchRes.latencyMs}ms)`,
+        tone: launchRes.ok ? "ok" : "err",
+      });
+      pushHistory(
+        phraseLabel,
+        launchRes.ok ? `Open ${def.label} (+ search link)` : `Open ${def.label} failed`,
+        sourceLabel,
+        launchRes.ok
+      );
+    },
+    [config, persistConfig, pushHistory]
+  );
+
+  const executeActions = useCallback(
+    async (actions: TvCommandAction[], phraseLabel: string, sourceLabel: string) => {
+      const playAction = actions.find(
+        (a): a is Extract<TvCommandAction, { type: "play_in_app" }> => a.type === "play_in_app"
+      );
+      const otherActions = actions.filter((a) => a.type !== "play_in_app");
+
+      const shouldClearCard =
+        !playAction &&
+        otherActions.some(
+          (a) =>
+            a.type === "launch_app" ||
+            a.type === "power_off" ||
+            a.type === "channel_number" ||
+            (a.type === "key" && (a.key === "KEY_HOME" || a.key === "KEY_EXIT"))
+        );
+      if (shouldClearCard) {
+        setMediaCard(null);
+      }
+
+      if (otherActions.length > 0) {
+        if (config.mode === "simulator") {
+          setSimState((prev) => otherActions.reduce(applyActionToSimulator, prev));
+          setLastLatency(12);
+          const summary = otherActions.map((a) => a.label).join(" → ");
+          setFeedback({ text: `${summary} · simulator`, tone: "ok" });
+          pushHistory(phraseLabel, summary, sourceLabel, true);
+        } else {
+          const result = await dispatchToNativeTizen(otherActions, config);
+          setLastLatency(result.latencyMs);
+          if (result.newToken) {
+            persistConfig({ ...config, pairingToken: result.newToken });
+          }
+          setFeedback({
+            text: `${result.message} (${result.latencyMs}ms)`,
+            tone: result.ok ? "ok" : "err",
+          });
+          pushHistory(
+            phraseLabel,
+            result.ok ? otherActions.map((a) => a.label).join(" → ") : "Failed",
+            sourceLabel,
+            result.ok
+          );
+        }
+      }
+
+      if (playAction) {
+        await executePlayInApp(playAction, phraseLabel, sourceLabel);
+      }
+    },
+    [config, executePlayInApp, persistConfig, pushHistory]
   );
 
   const submitVoiceText = useCallback(
@@ -617,6 +866,108 @@ export function SmartVoiceApp() {
     recognition.start();
   };
 
+  const handlePlayYouTubeMatch = useCallback(
+    async (
+      match: MediaMatch,
+      mode: "auto" | "dial" | "ws_deeplink" = "auto"
+    ) => {
+      if (config.mode === "simulator") {
+        setSimState((prev) => ({
+          ...prev,
+          powerOn: true,
+          activeApp: "youtube",
+          playing: true,
+          nowPlaying: `▶ ${match.title}`,
+          lastKeyLabel: `YT:${match.videoId}`,
+        }));
+        setMediaCard((prev) =>
+          prev
+            ? {
+                ...prev,
+                videoId: match.videoId,
+                title: match.title,
+                channel: match.channel ?? null,
+                duration: match.duration ?? null,
+                method: "simulator",
+                note: "Switched YouTube video (Simulator preview).",
+              }
+            : prev
+        );
+        setFeedback({ text: `Playing "${match.title}" in YouTube · simulator`, tone: "ok" });
+        return;
+      }
+
+      setBusy(true);
+      try {
+        const res = await playYouTubeOnNativeTizen(match.videoId, config, mode);
+        setLastLatency(res.latencyMs);
+        if (res.newToken) {
+          persistConfig({ ...config, pairingToken: res.newToken });
+        }
+        setMediaCard((prev) =>
+          prev
+            ? {
+                ...prev,
+                videoId: match.videoId,
+                title: match.title,
+                channel: match.channel ?? null,
+                duration: match.duration ?? null,
+                method: res.method,
+                note: res.ok
+                  ? `${res.message} · Method: ${res.method === "dial" ? "DIAL" : "Deep Link"}.`
+                  : res.message,
+              }
+            : prev
+        );
+        setFeedback({
+          text: `${res.message} (${res.latencyMs}ms)`,
+          tone: res.ok ? "ok" : "err",
+        });
+      } finally {
+        setBusy(false);
+      }
+    },
+    [config, persistConfig]
+  );
+
+  const handleOpenMediaInBrowser = useCallback(
+    async (card: MediaCardState) => {
+      if (config.mode === "simulator") {
+        setSimState((prev) => ({
+          ...prev,
+          powerOn: true,
+          activeApp: "browser",
+          playing: true,
+          nowPlaying: `Browser: ${card.appLabel} "${card.query}"`,
+          lastKeyLabel: "WEB:SEARCH",
+        }));
+        setFeedback({
+          text: `Opened ${card.appLabel} search for "${card.query}" in TV Browser · simulator`,
+          tone: "ok",
+        });
+        pushHistory(`Browser: ${card.query}`, `${card.appLabel} search`, "media", true);
+        return;
+      }
+
+      setBusy(true);
+      try {
+        const res = await openUrlOnNativeTizen(card.searchUrl, config);
+        setLastLatency(res.latencyMs);
+        if (res.newToken) {
+          persistConfig({ ...config, pairingToken: res.newToken });
+        }
+        setFeedback({
+          text: `${res.message} (${res.latencyMs}ms)`,
+          tone: res.ok ? "ok" : "err",
+        });
+        pushHistory(`Browser: ${card.query}`, `${card.appLabel} search`, "media", res.ok);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [config, persistConfig, pushHistory]
+  );
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -743,12 +1094,112 @@ export function SmartVoiceApp() {
 
           <div className="transcript-box" aria-live="polite">
             <div className={`transcript-text ${transcript ? "" : "placeholder"}`}>
-              {transcript || "Try “sound penchu 3” or “యూట్యూబ్ ఓపెన్ చేయి”"}
+              {transcript || "Try “play attention in youtube” or “యూట్యూబ్‌లో అటెన్షన్ ప్లే చేయి”"}
             </div>
             <div className={`feedback-line ${feedback.tone === "idle" ? "" : feedback.tone}`}>
               {feedback.text}
             </div>
           </div>
+
+          {mediaCard && (
+            <div className="media-card" role="region" aria-label={`${mediaCard.appLabel} playback options`}>
+              <div className="media-card-head">
+                <div className="media-card-meta">
+                  <span className="media-card-app">{mediaCard.appLabel}</span>
+                  <span className="media-card-title">
+                    {mediaCard.title || `Search: "${mediaCard.query}"`}
+                  </span>
+                  {(mediaCard.channel || mediaCard.duration) && (
+                    <span className="media-card-sub">
+                      {[mediaCard.channel, mediaCard.duration].filter(Boolean).join(" · ")}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="media-card-close"
+                  onClick={() => setMediaCard(null)}
+                  aria-label="Dismiss media card"
+                >
+                  ×
+                </button>
+              </div>
+
+              <p className="media-card-note">{mediaCard.note}</p>
+
+              <div className="media-card-actions">
+                {mediaCard.app === "youtube" && mediaCard.videoId && (
+                  <>
+                    <button
+                      type="button"
+                      className="media-action-btn primary"
+                      disabled={busy}
+                      onClick={() =>
+                        handleQuickButton({
+                          type: "key",
+                          key: "KEY_ENTER",
+                          repeat: 1,
+                          label: "Confirm OK",
+                        })
+                      }
+                    >
+                      OK (Play)
+                    </button>
+                    {config.mode === "capacitor-tizen" && (
+                      <button
+                        type="button"
+                        className="media-action-btn"
+                        disabled={busy}
+                        onClick={() =>
+                          void handlePlayYouTubeMatch(
+                            {
+                              videoId: mediaCard.videoId!,
+                              title: mediaCard.title || mediaCard.query,
+                              channel: mediaCard.channel ?? undefined,
+                              duration: mediaCard.duration ?? undefined,
+                            },
+                            mediaCard.method === "dial" ? "ws_deeplink" : "dial"
+                          )
+                        }
+                      >
+                        {mediaCard.method === "dial" ? "Try Deep Link" : "Try DIAL"}
+                      </button>
+                    )}
+                  </>
+                )}
+                <button
+                  type="button"
+                  className={`media-action-btn ${mediaCard.videoId ? "" : "primary"}`}
+                  disabled={busy}
+                  onClick={() => void handleOpenMediaInBrowser(mediaCard)}
+                >
+                  {mediaCard.app === "youtube"
+                    ? "YT in Browser"
+                    : `Search ${mediaCard.appLabel} in Browser`}
+                </button>
+              </div>
+
+              {mediaCard.app === "youtube" && mediaCard.results.length > 1 && (
+                <div className="media-alt-list" aria-label="More YouTube matches">
+                  {mediaCard.results
+                    .filter((item) => item.videoId !== mediaCard.videoId)
+                    .slice(0, 3)
+                    .map((item) => (
+                      <button
+                        key={item.videoId}
+                        type="button"
+                        className="media-alt-chip"
+                        disabled={busy}
+                        onClick={() => void handlePlayYouTubeMatch(item, "auto")}
+                        title={item.title}
+                      >
+                        ▶ {item.title}
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
 
           <form className="command-form" onSubmit={handleTextSubmit}>
             <label htmlFor="cmd-input" className="sr-only">

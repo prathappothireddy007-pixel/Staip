@@ -7,6 +7,7 @@ import android.util.Base64;
 
 import androidx.activity.result.ActivityResult;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -14,6 +15,7 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.net.DatagramPacket;
@@ -27,6 +29,10 @@ import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -63,6 +69,7 @@ public class SamsungTvPlugin extends Plugin {
     private String activeIp = "";
     private volatile boolean imeActive = false;
     private volatile String lastTvEvent = "";
+    private final ConcurrentHashMap<String, String> installedAppIdsByName = new ConcurrentHashMap<>();
 
     private static boolean isPrivateLanIp(String host) {
         return host.startsWith("192.168.")
@@ -125,6 +132,35 @@ public class SamsungTvPlugin extends Plugin {
         }
     }
 
+    private void cacheInstalledApps(JSONObject data) {
+        if (data == null) return;
+        JSONArray list = data.optJSONArray("data");
+        if (list == null) return;
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject app = list.optJSONObject(i);
+            if (app == null) continue;
+            String id = app.optString("appId", "").trim();
+            String name = app.optString("name", "").trim().toLowerCase(Locale.ROOT);
+            if (!id.isEmpty() && !name.isEmpty()) {
+                installedAppIdsByName.put(name, id);
+            }
+        }
+    }
+
+    private void requestInstalledApps(WebSocket socket) {
+        if (socket == null) return;
+        try {
+            JSONObject payload = new JSONObject()
+                    .put("method", "ms.channel.emit")
+                    .put("params", new JSONObject()
+                            .put("event", "ed.installedApp.get")
+                            .put("to", "host"));
+            socket.send(payload.toString());
+        } catch (Exception ignored) {
+            // Optional enhancement; ignore if TV doesn't respond
+        }
+    }
+
     private ConnectAttemptResult attemptWsConnect(
             String ip,
             int port,
@@ -158,6 +194,8 @@ public class SamsungTvPlugin extends Plugin {
                             imeActive = true;
                         } else if ("ms.remote.imeEnd".equals(event)) {
                             imeActive = false;
+                        } else if ("ed.installedApp.get".equals(event)) {
+                            cacheInstalledApps(json.optJSONObject("data"));
                         }
                         if ("ms.channel.connect".equals(event)) {
                             JSONObject data = json.optJSONObject("data");
@@ -165,6 +203,7 @@ public class SamsungTvPlugin extends Plugin {
                                 receivedToken.set(data.optString("token", ""));
                             }
                             successRef.set(true);
+                            requestInstalledApps(socket);
                             latch.countDown();
                         } else if ("ms.channel.unauthorized".equals(event)) {
                             errorRef.set("TV denied pairing on " + endpoint + ". Press Allow on the TV popup (or check Device Connect Manager).");
@@ -461,9 +500,45 @@ public class SamsungTvPlugin extends Plugin {
         }
     }
 
+    private ArrayList<String> resolveAppCandidates(String primaryId, JSArray extraIds, JSArray nameHints) {
+        LinkedHashSet<String> candidates = new LinkedHashSet<>();
+
+        // 1. Prefer live installed app ID returned by the TV itself via ed.installedApp.get
+        if (nameHints != null && !installedAppIdsByName.isEmpty()) {
+            for (int i = 0; i < nameHints.length(); i++) {
+                String hint = nameHints.optString(i, "").trim().toLowerCase(Locale.ROOT);
+                if (hint.isEmpty()) continue;
+                for (Map.Entry<String, String> entry : installedAppIdsByName.entrySet()) {
+                    if (entry.getKey().contains(hint) && !entry.getValue().isEmpty()) {
+                        candidates.add(entry.getValue());
+                    }
+                }
+            }
+        }
+
+        // 2. Explicit primary appId
+        if (primaryId != null && !primaryId.trim().isEmpty()) {
+            candidates.add(primaryId.trim());
+        }
+
+        // 3. Fallback appIds (e.g. 2020+ vs older Samsung Tizen firmware IDs)
+        if (extraIds != null) {
+            for (int i = 0; i < extraIds.length(); i++) {
+                String id = extraIds.optString(i, "").trim();
+                if (!id.isEmpty()) {
+                    candidates.add(id);
+                }
+            }
+        }
+
+        return new ArrayList<>(candidates);
+    }
+
     @PluginMethod
     public void launchApp(PluginCall call) {
         String appId = call.getString("appId", "");
+        JSArray appIds = call.getArray("appIds");
+        JSArray nameHints = call.getArray("nameHints");
         WebSocket socket;
         String ip;
         synchronized (socketLock) {
@@ -471,25 +546,39 @@ public class SamsungTvPlugin extends Plugin {
             ip = activeIp;
         }
 
+        ArrayList<String> candidates = resolveAppCandidates(appId, appIds, nameHints);
+        if (candidates.isEmpty()) {
+            call.resolve(new JSObject()
+                    .put("ok", false)
+                    .put("message", "App ID not detected on this TV yet — use Search in TV Browser below."));
+            return;
+        }
+
         // Try Samsung Tizen REST API on port 8001 first (works reliably on 2020 FHD BASIC2)
         if (ip != null && !ip.isEmpty()) {
-            try {
-                OkHttpClient restClient = new OkHttpClient.Builder()
-                        .connectTimeout(3, TimeUnit.SECONDS)
-                        .readTimeout(3, TimeUnit.SECONDS)
-                        .build();
-                Request req = new Request.Builder()
-                        .url("http://" + ip + ":8001/api/v2/applications/" + appId)
-                        .post(RequestBody.create(new byte[0], MediaType.parse("application/json")))
-                        .build();
-                try (Response resp = restClient.newCall(req).execute()) {
-                    if (resp.isSuccessful()) {
-                        call.resolve(new JSObject().put("ok", true).put("message", "Launched app " + appId));
-                        return;
+            OkHttpClient restClient = new OkHttpClient.Builder()
+                    .connectTimeout(2500, TimeUnit.MILLISECONDS)
+                    .readTimeout(2500, TimeUnit.MILLISECONDS)
+                    .build();
+            for (String candidate : candidates) {
+                try {
+                    Request req = new Request.Builder()
+                            .url("http://" + ip + ":8001/api/v2/applications/" + candidate)
+                            .post(RequestBody.create(new byte[0], MediaType.parse("application/json")))
+                            .build();
+                    try (Response resp = restClient.newCall(req).execute()) {
+                        if (resp.isSuccessful()) {
+                            call.resolve(new JSObject()
+                                    .put("ok", true)
+                                    .put("appId", candidate)
+                                    .put("method", "rest")
+                                    .put("message", "Launched app " + candidate));
+                            return;
+                        }
                     }
+                } catch (Exception ignored) {
+                    // Try next candidate or fall back to WebSocket
                 }
-            } catch (Exception ignored) {
-                // Fall back to WebSocket launch below
             }
         }
 
@@ -497,10 +586,11 @@ public class SamsungTvPlugin extends Plugin {
             call.resolve(new JSObject().put("ok", false).put("message", "Not connected to TV."));
             return;
         }
+        String fallbackId = candidates.get(0);
         try {
             JSONObject data = new JSONObject()
                     .put("action_type", "NATIVE_LAUNCH")
-                    .put("appId", appId);
+                    .put("appId", fallbackId);
             JSONObject params = new JSONObject()
                     .put("event", "ed.apps.launch")
                     .put("to", "host")
@@ -509,10 +599,107 @@ public class SamsungTvPlugin extends Plugin {
                     .put("method", "ms.channel.emit")
                     .put("params", params);
             boolean sent = socket.send(payload.toString());
-            call.resolve(new JSObject().put("ok", sent).put("message", sent ? "Launching app " + appId : "Launch failed"));
+            call.resolve(new JSObject()
+                    .put("ok", sent)
+                    .put("appId", fallbackId)
+                    .put("method", "ws")
+                    .put("message", sent ? "Launching app " + fallbackId : "Launch failed"));
         } catch (Exception e) {
             call.resolve(new JSObject().put("ok", false).put("message", e.getMessage()));
         }
+    }
+
+    private boolean sendYouTubeDeepLink(WebSocket socket, String videoId) {
+        if (socket == null) return false;
+        try {
+            JSONObject data = new JSONObject()
+                    .put("appId", "111299001912")
+                    .put("action_type", "DEEP_LINK")
+                    .put("metaTag", "v=" + videoId);
+            JSONObject params = new JSONObject()
+                    .put("event", "ed.apps.launch")
+                    .put("to", "host")
+                    .put("data", data);
+            JSONObject payload = new JSONObject()
+                    .put("method", "ms.channel.emit")
+                    .put("params", params);
+            return socket.send(payload.toString());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    @PluginMethod
+    public void playYouTube(PluginCall call) {
+        String videoId = call.getString("videoId", "").trim();
+        String mode = call.getString("mode", "auto").trim().toLowerCase(Locale.ROOT);
+        if (!videoId.matches("^[A-Za-z0-9_-]{11}$")) {
+            call.resolve(new JSObject().put("ok", false).put("message", "Invalid YouTube video ID."));
+            return;
+        }
+
+        WebSocket socket;
+        String ip;
+        synchronized (socketLock) {
+            socket = activeSocket;
+            ip = activeIp;
+        }
+
+        boolean tryDial = "auto".equals(mode) || "dial".equals(mode);
+        boolean tryWs = "auto".equals(mode) || "ws_deeplink".equals(mode);
+
+        // 1. Try DIAL POST http://<TV_IP>:8080/ws/apps/YouTube with body v=<VIDEO_ID>
+        //    Opens the official Samsung YouTube TV app directly to the requested video.
+        if (tryDial && ip != null && !ip.isEmpty()) {
+            try {
+                OkHttpClient dialClient = new OkHttpClient.Builder()
+                        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+                        .readTimeout(3000, TimeUnit.MILLISECONDS)
+                        .build();
+                RequestBody body = RequestBody.create(
+                        ("v=" + videoId).getBytes(StandardCharsets.UTF_8),
+                        MediaType.parse("text/plain; charset=utf-8")
+                );
+                Request req = new Request.Builder()
+                        .url("http://" + ip + ":8080/ws/apps/YouTube")
+                        .post(body)
+                        .build();
+                try (Response resp = dialClient.newCall(req).execute()) {
+                    if (resp.isSuccessful()) {
+                        call.resolve(new JSObject()
+                                .put("ok", true)
+                                .put("method", "dial")
+                                .put("videoId", videoId)
+                                .put("mayNeedConfirm", true)
+                                .put("message", "Sent video to YouTube app (tap OK if TV asks to play)"));
+                        return;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Fall through to WebSocket DEEP_LINK when DIAL port 8080 is closed/blocked
+            }
+        }
+
+        // 2. Fallback: WebSocket ed.apps.launch with DEEP_LINK metaTag "v=<VIDEO_ID>"
+        if (tryWs && socket != null) {
+            boolean sent = sendYouTubeDeepLink(socket, videoId);
+            if (sent) {
+                call.resolve(new JSObject()
+                        .put("ok", true)
+                        .put("method", "ws_deeplink")
+                        .put("videoId", videoId)
+                        .put("mayNeedConfirm", true)
+                        .put("message", "Launched video in YouTube app via deep link (tap OK if prompted)"));
+                return;
+            }
+        }
+
+        call.resolve(new JSObject()
+                .put("ok", false)
+                .put("method", mode)
+                .put("message", socket == null
+                        ? "Not connected to TV."
+                        : "Could not launch YouTube video directly — try YT in Browser below."));
     }
 
     @PluginMethod
